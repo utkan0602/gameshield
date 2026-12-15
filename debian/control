@@ -1,0 +1,26 @@
+Source: gameshield
+Section: utils
+Priority: optional
+Maintainer: Utkan DİNDAROĞLU <utkan458@gmail.com>
+Build-Depends: debhelper-compat (= 13),
+               bats <!nocheck>,
+               shellcheck <!nocheck>
+Standards-Version: 4.6.2
+Rules-Requires-Root: no
+Homepage: https://github.com/utkan0602/gameshield
+Vcs-Git: https://github.com/utkan0602/gameshield.git -b debian/main
+Vcs-Browser: https://github.com/utkan0602/gameshield/tree/debian/main
+
+Package: gameshield
+Architecture: all
+Depends: ${misc:Depends}, systemd
+Description: limit background CPU use while gaming
+ gameshield detects games and limits background applications in the systemd
+ user manager's app.slice. It uses cgroup v2 CPUQuota to limit each background
+ unit and AllowedCPUs to restrict CPU placement when cpuset is delegated.
+ Kernel pressure stall information (PSI) lets it adjust CPU quotas as game CPU
+ pressure changes.
+ .
+ It requires a systemd user session, a unified cgroup v2 hierarchy with the
+ CPU controller, Bash 4.4 or later, coreutils, and flock from util-linux. The
+ user service is disabled by default.

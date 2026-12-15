@@ -1,0 +1,3 @@
+Test-Command: gameshield --version && gameshield --help
+Depends: @
+Restrictions: superficial

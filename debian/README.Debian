@@ -1,0 +1,21 @@
+The gameshield user service is disabled by default. Before enabling it, run
+the following command from your user session.
+
+    gameshield doctor
+
+CPU quotas require the cpu controller to be delegated to the systemd user
+manager. Ubuntu 22.04's user@.service delegates only pids and memory by
+default. CPU placement also requires the cpuset controller. gameshield uses
+CPU quotas alone when cpu is available and cpuset is missing.
+
+An administrator can delegate both controllers by putting the following
+configuration in /etc/systemd/system/user@.service.d/delegate.conf.
+
+    [Service]
+    Delegate=cpu cpuset io memory pids
+
+Run sudo systemctl daemon-reload and reboot to apply the delegation. Run
+gameshield doctor again from your user session to confirm the controllers
+are available. Then enable and start the service from that session.
+
+    systemctl --user enable --now gameshield

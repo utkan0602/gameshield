@@ -1,0 +1,34 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: gameshield
+Source: https://github.com/utkan0602/gameshield
+
+Files: *
+Copyright: 2026 Utkan DİNDAROĞLU <utkan458@gmail.com>
+License: GPL-3
+
+Files: LICENSE
+Copyright: 2007 Free Software Foundation, Inc. <https://fsf.org/>
+License: GPL-3-verbatim
+ Everyone is permitted to copy and distribute verbatim copies
+ of this license document, but changing it is not allowed.
+
+Files: debian/*
+Copyright: 2026 Utkan DİNDAROĞLU <utkan458@gmail.com>
+License: GPL-3+
+
+License: GPL-3
+ This program is free software: you can redistribute it and/or modify it
+ under the terms of the GNU General Public License version 3 as published
+ by the Free Software Foundation.
+ .
+ On Debian systems, the complete text of the GNU General Public License
+ version 3 can be found in /usr/share/common-licenses/GPL-3.
+
+License: GPL-3+
+ This program is free software: you can redistribute it and/or modify it
+ under the terms of the GNU General Public License as published by the Free
+ Software Foundation, either version 3 of the License, or (at your option)
+ any later version.
+ .
+ On Debian systems, the complete text of the GNU General Public License
+ version 3 can be found in /usr/share/common-licenses/GPL-3.
