@@ -27,4 +27,5 @@ uninstall:
 
 check:
 	shellcheck -x bin/gameshield tests/bin/systemctl tests/helpers.bash
+	shellcheck -s bash -x tests/*.bats
 	bats tests

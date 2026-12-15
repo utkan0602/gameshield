@@ -120,9 +120,11 @@ load_config() {
         return 1
     fi
     psi_low=$number
-    regex_status=0
-    [[ '' =~ ${config[exclude]} ]] || regex_status=$?
-    if ((regex_status == 2)); then
+    if {
+        [[ '' =~ ${config[exclude]} ]]
+        regex_status=$?
+        ((regex_status == 2))
+    }; then
         log "exclude must be a valid extended regular expression"
         return 1
     fi
@@ -230,8 +232,8 @@ select_lower_group() {
     local attribute=$1 groups=$2 cpu line amount lowest='' scale
     local -A sizes=()
     local -a values=()
-    local -n topology=$3
-    for cpu in "${!topology[@]}"; do
+    shift 2
+    for cpu in "$@"; do
         if ! read_line "$cpu_dir/cpu$cpu/$attribute"; then
             [[ ! ${online[cpu]+online} ]] || return 1
             continue
@@ -321,11 +323,11 @@ detect_cpu_split() {
         { read_line "$sysfs/devices/cpu_atom/cpus" || :; } &&
         { [[ -z $line ]] || parse_cpus "$line" selected; }; then
         split_rule='Intel hybrid'
-    elif select_lower_group cpu_capacity 0 hardware; then
+    elif select_lower_group cpu_capacity 0 "${!hardware[@]}"; then
         split_rule='ARM big.LITTLE'
-    elif ((amd)) && select_lower_group cache/index3/size 0 hardware; then
+    elif ((amd)) && select_lower_group cache/index3/size 0 "${!hardware[@]}"; then
         split_rule='AMD X3D'
-    elif ((amd)) && select_lower_group cpufreq/cpuinfo_max_freq 2 hardware; then
+    elif ((amd)) && select_lower_group cpufreq/cpuinfo_max_freq 2 "${!hardware[@]}"; then
         split_rule='mixed Zen 5/5c'
     else
         split_rule='uniform cores'
@@ -466,14 +468,16 @@ protect_game_path() {
     system_pressure=1
 }
 
+# shellcheck disable=SC2034  # group_path is a nameref that writes the caller's variable
 read_process_cgroup() {
     local hierarchy controllers_field candidate
-    path=''
+    local -n group_path=$2
+    group_path=''
     [[ -f $1/cgroup && -r $1/cgroup ]] || return 1
     while IFS=: read -r hierarchy controllers_field candidate; do
         if [[ $hierarchy == 0 && -z $controllers_field ]] && valid_cgroup_path "$candidate"; then
-            path=$candidate
-            [[ -d ${cgroup%/}$path ]]
+            group_path=$candidate
+            [[ -d ${cgroup%/}$candidate ]]
             return
         fi
     done 2>/dev/null < "$1/cgroup"
@@ -551,7 +555,7 @@ process_start() {
 }
 
 manual_target() (
-    local kind='' target='' start extra current details key value id='' path='' group='' state='' load=''
+    local kind='' target='' start extra current details key value id='' pid_path='' group='' state='' load=''
     [[ -f $runtime/manual ]] || return 1
     # Serialize expiry with replacements from on and off.
     local manual_lock
@@ -565,11 +569,11 @@ manual_target() (
                 -z $extra && -d $proc/$target ]] && is_user_process "$proc/$target"; then
                 current=$(process_start "$proc/$target") || return 2
                 if [[ $current == "$start" ]]; then
-                    if ! read_process_cgroup "$proc/$target"; then
-                        printf '%s\n' "$path"
+                    if ! read_process_cgroup "$proc/$target" pid_path; then
+                        printf '%s\n' "$pid_path"
                         return 2
                     fi
-                    printf '%s\n' "$path"
+                    printf '%s\n' "$pid_path"
                     return
                 fi
             fi
@@ -610,7 +614,7 @@ manual_target() (
 )
 
 discover() {
-    local unit path pid_dir result manual
+    local unit path='' pid_dir result manual
     local -a sources=()
     protected=()
     game_units=()
@@ -626,7 +630,7 @@ discover() {
         log "cannot enumerate active user units; keeping existing limits"
         return 1
     fi
-    if read_process_cgroup "$proc/self"; then
+    if read_process_cgroup "$proc/self" path; then
         protect_path "$path"
     else
         ambiguous=1
@@ -641,12 +645,14 @@ discover() {
         fi
     done
     for pid_dir in "$proc"/[0-9]*; do
-        [[ -d $pid_dir && ${pid_dir##*/} =~ ^[0-9]+$ ]] && is_user_process "$pid_dir" || continue
+        if [[ ! -d $pid_dir || ! ${pid_dir##*/} =~ ^[0-9]+$ ]] || ! is_user_process "$pid_dir"; then
+            continue
+        fi
         process_matches "$pid_dir" || continue
         if ((${#sources[@]} == 0)) || [[ ${sources[-1]} != process ]]; then
             sources+=(process)
         fi
-        if read_process_cgroup "$pid_dir"; then
+        if read_process_cgroup "$pid_dir" path; then
             protect_game_path "$path"
         else
             [[ -z $path ]] || protect_path "$path"
@@ -740,7 +746,7 @@ quota_is_set() {
         [[ $line =~ ^([1-9][0-9]{0,12})[[:space:]]([1-9][0-9]{0,6})$ ]] || return 1
     if (($# == 2)); then
         # systemd rounds down to microseconds and enforces the kernel's 1 ms minimum.
-        expected=$(($2 * ${BASH_REMATCH[2]} / 100))
+        expected=$(($2 * BASH_REMATCH[2] / 100))
         ((expected >= 1000)) || expected=1000
         ((BASH_REMATCH[1] == expected))
     fi
@@ -890,7 +896,9 @@ sync_limits() {
     for unit in "${!tracked[@]}"; do
         path=${unit_paths[$unit]:-}
         if ((ambiguous)); then
-            [[ -n $path ]] && path_is_protected "$path" || continue
+            if [[ -z $path ]] || ! path_is_protected "$path"; then
+                continue
+            fi
         elif [[ ${targets[$unit]+target} && ${applied[$unit]+applied} &&
             ${applied_mask[$unit]} == "$session_mask" ]]; then
             continue

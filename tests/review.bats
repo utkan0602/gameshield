@@ -1,18 +1,12 @@
 #!/usr/bin/env bats
 # SPDX-License-Identifier: GPL-3.0-only
 
-load helpers
+# shellcheck source=tests/helpers.bash
+source "$BATS_TEST_DIRNAME/helpers.bash"
 
 setup() {
     setup_fixture
     shield=$TEST_PROJECT/bin/gameshield
-}
-
-teardown() {
-    if [[ -n ${test_daemon_pid:-} ]]; then
-        kill -TERM "$test_daemon_pid" 2>/dev/null || :
-        wait "$test_daemon_pid" 2>/dev/null || :
-    fi
 }
 
 @test "manual mode requires a target and expires when its PID disappears" {
@@ -26,7 +20,8 @@ teardown() {
     load_daemon
     tick
     grep -Fx 'browser.scope CPUQuota=800% AllowedCPUs=16-23' "$TEST_SYSTEMCTL_LOG"
-    ! grep -F 'game.scope ' "$TEST_SYSTEMCTL_LOG"
+    run grep -F 'game.scope ' "$TEST_SYSTEMCTL_LOG"
+    [ "$status" -eq 1 ]
     rm -r -- "$GAMESHIELD_PROC/123"
     tick
     [ ! -e "$runtime/manual" ]
@@ -39,7 +34,8 @@ teardown() {
     "$shield" on --unit game.scope
     load_daemon
     tick
-    ! grep -F 'game.scope ' "$TEST_SYSTEMCTL_LOG"
+    run grep -F 'game.scope ' "$TEST_SYSTEMCTL_LOG"
+    [ "$status" -eq 1 ]
     printf 'inactive\n' > "$TEST_SYSTEMCTL_UNITS/game.scope/ActiveState"
     tick
     [ ! -e "$runtime/manual" ]
@@ -79,11 +75,10 @@ teardown() {
 }
 
 @test "an unresolved matching PID blocks new limits and pressure adjustments" {
-    export GAMESHIELD_GAME_PROCESSES=game
     app browser.scope
     fixture_process 123 game /session-test.scope
     rm "$GAMESHIELD_PROC/123/cgroup"
-    load_daemon
+    GAMESHIELD_GAME_PROCESSES=game load_daemon
     tick
     [ ! -s "$TEST_SYSTEMCTL_LOG" ]
     fixture_process 123 game /session-test.scope
@@ -100,17 +95,17 @@ teardown() {
 }
 
 @test "pressure writes never use the targets of a previous scan" {
-    export GAMESHIELD_GAME_PROCESSES=game
     app app-steam-app42.scope
     app browser.scope
     app background.scope
     set_pressure "$GAMESHIELD_CGROUP$TEST_APP/app-steam-app42.scope/cpu.pressure" 20.00
-    load_daemon
+    GAMESHIELD_GAME_PROCESSES=game load_daemon
     tick
     fixture_process 123 game "$TEST_APP/browser.scope"
     pressure_tick
     grep -Fx 'browser.scope CPUQuota= AllowedCPUs=' "$TEST_SYSTEMCTL_LOG"
-    ! grep -Fx 'browser.scope CPUQuota=560%' "$TEST_SYSTEMCTL_LOG"
+    run grep -Fx 'browser.scope CPUQuota=560%' "$TEST_SYSTEMCTL_LOG"
+    [ "$status" -eq 1 ]
     grep -Fx 'background.scope CPUQuota=560%' "$TEST_SYSTEMCTL_LOG"
 }
 
@@ -162,25 +157,23 @@ teardown() {
 }
 
 @test "another user's Steam environment and comm are ignored" {
-    export GAMESHIELD_GAME_PROCESSES=game
     app browser.scope
     app game.scope
     fixture_process 123 game "$TEST_APP/game.scope" SteamAppId=42
     printf 'Uid:\t%d\t%d\t%d\t%d\n' "$((UID+1))" "$((UID+1))" "$((UID+1))" "$((UID+1))" > "$GAMESHIELD_PROC/123/status"
-    load_daemon
+    GAMESHIELD_GAME_PROCESSES=game load_daemon
     tick
     [ "$active" -eq 0 ]
     [ ! -s "$TEST_SYSTEMCTL_LOG" ]
 }
 
 @test "a non-app game uses system pressure even if its session scope has pressure" {
-    export GAMESHIELD_GAME_PROCESSES=game
     app game.scope
     app browser.scope
     fixture_process 123 game /session-test.scope
     set_pressure "$GAMESHIELD_CGROUP/session-test.scope/cpu.pressure" 1.00
     set_pressure "$GAMESHIELD_PROC/pressure/cpu" 22.00
-    load_daemon
+    GAMESHIELD_GAME_PROCESSES=game load_daemon
     tick
     pressure_tick
     [ "$last_pressure" = 22.00 ]
@@ -195,13 +188,13 @@ teardown() {
     printf '500ms\n' > "$TEST_SYSTEMCTL_UNITS/capped.scope/CPUQuotaPerSecUSec"
     manual_game
     load_daemon
-    tick > "$BATS_TEST_TMPDIR/tick.log" 2>&1
+    tick > "$TEST_TMPDIR/tick.log" 2>&1
     [ "$(<"$TEST_SYSTEMCTL_UNITS/pinned.scope/AllowedCPUs")" = 0-3 ]
     [ "$(<"$TEST_SYSTEMCTL_UNITS/capped.scope/CPUQuotaPerSecUSec")" = 500ms ]
     printf '\n' > "$TEST_SYSTEMCTL_UNITS/pinned.scope/AllowedCPUs"
     printf 'infinity\n' > "$TEST_SYSTEMCTL_UNITS/capped.scope/CPUQuotaPerSecUSec"
-    tick >> "$BATS_TEST_TMPDIR/tick.log" 2>&1
-    [ "$(grep -c 'because it already has CPU limits' "$BATS_TEST_TMPDIR/tick.log")" -eq 2 ]
+    tick >> "$TEST_TMPDIR/tick.log" 2>&1
+    [ "$(grep -c 'because it already has CPU limits' "$TEST_TMPDIR/tick.log")" -eq 2 ]
     [ "$(wc -l < "$TEST_SYSTEMCTL_LOG")" -eq 1 ]
     "$shield" off
     tick
@@ -216,6 +209,8 @@ teardown() {
     load_daemon
     tick
     "$shield" off
+    # The daemon calls this override when it removes the journal.
+    # shellcheck disable=SC2317,SC2329
     rm() {
         [[ ${!#} != "$state_file" ]] || return 1
         command rm "$@"

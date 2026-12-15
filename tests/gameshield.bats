@@ -1,17 +1,11 @@
 #!/usr/bin/env bats
 # SPDX-License-Identifier: GPL-3.0-only
 
-load helpers
+# shellcheck source=tests/helpers.bash
+source "$BATS_TEST_DIRNAME/helpers.bash"
 
 setup() {
     setup_fixture
-}
-
-teardown() {
-    if [[ -n ${test_daemon_pid:-} ]]; then
-        kill -TERM "$test_daemon_pid" 2>/dev/null || :
-        wait "$test_daemon_pid" 2>/dev/null || :
-    fi
 }
 
 @test "Intel hybrid wins and selects the online Atom CPUs" {
@@ -86,8 +80,7 @@ teardown() {
 
 @test "a CPU override removes offline CPUs and includes online SMT siblings" {
     set_topology 16 8
-    export GAMESHIELD_BACKGROUND_CPUS=2,5,20
-    run "$TEST_PROJECT/bin/gameshield" status
+    GAMESHIELD_BACKGROUND_CPUS=2,5,20 run "$TEST_PROJECT/bin/gameshield" status
     [ "$status" -eq 0 ]
     [[ $output == *'CPU split: configuration override'* ]]
     [[ $output == *'Background CPUs: 2,5,10,13'* ]]
@@ -168,6 +161,10 @@ teardown() {
     tick
     [ "$(wc -l < "$TEST_SYSTEMCTL_LOG")" -eq 1 ]
     grep -Fx 'obsidian.scope CPUQuota=800% AllowedCPUs=16-23' "$TEST_SYSTEMCTL_LOG"
+
+    GAMESHIELD_EXCLUDE='[' run "$TEST_PROJECT/bin/gameshield" status
+    [ "$status" -eq 1 ]
+    [[ $output == *'exclude must be a valid extended regular expression'* ]]
 }
 
 @test "daemon startup restores stale state and TERM releases active limits" {
@@ -175,7 +172,7 @@ teardown() {
     app old.scope
     manual_game
     printf 'old.scope\t1\n' > "$XDG_RUNTIME_DIR/gameshield/limited"
-    "$TEST_PROJECT/bin/gameshield" run > "$BATS_TEST_TMPDIR/daemon.log" 2>&1 &
+    "$TEST_PROJECT/bin/gameshield" run > "$TEST_TMPDIR/daemon.log" 2>&1 &
     test_daemon_pid=$!
     wait_for_call 'browser.service CPUQuota=800% AllowedCPUs=16-23'
     [ "$(head -n 1 "$TEST_SYSTEMCTL_LOG")" = 'old.scope CPUQuota= AllowedCPUs=' ]
@@ -257,6 +254,41 @@ teardown() {
     grep -Fx 'browser.scope CPUQuota=700%' "$TEST_SYSTEMCTL_LOG"
 }
 
+@test "missing game PSI stays fixed and doctor warns if PSI is unavailable" {
+    app app-steam-app123.scope
+    app browser.scope
+    set_pressure "$GAMESHIELD_PROC/pressure/cpu" 45.00
+    load_daemon
+    tick
+    pressure_tick
+    [ "$quota" -eq 800 ]
+    rm "$GAMESHIELD_PROC/pressure/cpu"
+    run "$TEST_PROJECT/bin/gameshield" doctor
+    [ "$status" -eq 0 ]
+    [[ $output == *'WARN CPU pressure (PSI) is unavailable'* ]]
+}
+
+@test "fixed quota ignores pressure" {
+    app browser.scope
+    manual_game
+    set_pressure "$GAMESHIELD_PROC/pressure/cpu" 20.00
+    GAMESHIELD_CPU_QUOTA=250% load_daemon
+    tick
+    pressure_tick
+    [ "$quota" -eq 250 ]
+    grep -Fx 'browser.scope CPUQuota=250% AllowedCPUs=16-23' "$TEST_SYSTEMCTL_LOG"
+}
+
+@test "disabled adaptation ignores pressure" {
+    app browser.scope
+    manual_game
+    set_pressure "$GAMESHIELD_PROC/pressure/cpu" 20.00
+    GAMESHIELD_ADAPTIVE=no load_daemon
+    tick
+    pressure_tick
+    [ "$quota" -eq 800 ]
+}
+
 @test "system-wide PSI respects the floor the ceiling and a ten percent minimum change" {
     export GAMESHIELD_QUOTA_MIN=500%
     app browser.scope
@@ -291,37 +323,6 @@ teardown() {
     [ "$(grep -Fxc 'browser.scope CPUQuota=800%' "$TEST_SYSTEMCTL_LOG")" -eq 1 ]
 }
 
-@test "missing game PSI stays fixed and doctor warns if PSI is unavailable" {
-    app app-steam-app123.scope
-    app browser.scope
-    set_pressure "$GAMESHIELD_PROC/pressure/cpu" 45.00
-    load_daemon
-    tick
-    pressure_tick
-    [ "$quota" -eq 800 ]
-    rm "$GAMESHIELD_PROC/pressure/cpu"
-    run "$TEST_PROJECT/bin/gameshield" doctor
-    [ "$status" -eq 0 ]
-    [[ $output == *'WARN CPU pressure (PSI) is unavailable'* ]]
-}
-
-@test "fixed quota and disabled adaptation both ignore pressure" {
-    app browser.scope
-    manual_game
-    set_pressure "$GAMESHIELD_PROC/pressure/cpu" 20.00
-    export GAMESHIELD_CPU_QUOTA=250%
-    load_daemon
-    tick
-    pressure_tick
-    [ "$quota" -eq 250 ]
-    grep -Fx 'browser.scope CPUQuota=250% AllowedCPUs=16-23' "$TEST_SYSTEMCTL_LOG"
-    config[cpu_quota]=''
-    config[adaptive]=no
-    session_limits
-    pressure_tick
-    [ "$quota" -eq 800 ]
-}
-
 @test "missing cgroup v2 makes run and doctor fail" {
     rm "$GAMESHIELD_CGROUP/cgroup.controllers"
     run "$TEST_PROJECT/bin/gameshield" run
@@ -346,15 +347,14 @@ teardown() {
 @test "configuration reads comments, never executes values and honors environment overrides" {
     local config_file="$XDG_CONFIG_HOME/gameshield/gameshield.conf"
     printf '%s\n' '  # comment' '' '  background_cpus = 4-7  ' 'cpu_quota = 200%' \
-        'unknown_key=42' 'game_processes=$(touch never-run)' >> "$config_file"
+        'unknown_key=42' "game_processes=\$(touch never-run)" >> "$config_file"
     run "$TEST_PROJECT/bin/gameshield" status
     [ "$status" -eq 0 ]
     [[ $output == *"unknown key 'unknown_key'"* ]]
     [[ $output == *'Background CPUs: 4-7'* ]]
     [[ $output == *'Starting CPU quota per unit: 200%'* ]]
-    export GAMESHIELD_BACKGROUND_CPUS=2 GAMESHIELD_CPU_QUOTA=150%
-    cd "$BATS_TEST_TMPDIR"
-    run "$TEST_PROJECT/bin/gameshield" status
+    cd "$TEST_TMPDIR"
+    GAMESHIELD_BACKGROUND_CPUS=2 GAMESHIELD_CPU_QUOTA=150% run "$TEST_PROJECT/bin/gameshield" status
     [ "$status" -eq 0 ]
     [[ $output == *'Background CPUs: 2'* ]]
     [[ $output == *'Starting CPU quota per unit: 150%'* ]]

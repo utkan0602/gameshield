@@ -1,18 +1,12 @@
 #!/usr/bin/env bats
 # SPDX-License-Identifier: GPL-3.0-only
 
-load helpers
+# shellcheck source=tests/helpers.bash
+source "$BATS_TEST_DIRNAME/helpers.bash"
 
 setup() {
     setup_fixture
     shield=$TEST_PROJECT/bin/gameshield
-}
-
-teardown() {
-    if [[ -n ${test_daemon_pid:-} ]]; then
-        kill -TERM "$test_daemon_pid" 2>/dev/null || :
-        wait "$test_daemon_pid" 2>/dev/null || :
-    fi
 }
 
 @test "one CLI scan applies limits after journaling and releases them before exit" {
@@ -36,7 +30,7 @@ teardown() {
 @test "SIGKILL leaves limits recoverable even with invalid replacement configuration" {
     app app-steam-app42.scope
     app browser.scope
-    "$shield" run > "$BATS_TEST_TMPDIR/daemon.log" 2>&1 &
+    "$shield" run > "$TEST_TMPDIR/daemon.log" 2>&1 &
     test_daemon_pid=$!
     wait_for_call 'browser.scope CPUQuota=800% AllowedCPUs=16-23'
     kill -KILL "$test_daemon_pid"
@@ -58,7 +52,7 @@ teardown() {
 @test "TERM makes three attempts and release recovers the surviving journal" {
     app app-steam-app42.scope
     app browser.scope
-    TEST_FAIL_RESET=browser.scope "$shield" run > "$BATS_TEST_TMPDIR/daemon.log" 2>&1 &
+    TEST_FAIL_RESET=browser.scope "$shield" run > "$TEST_TMPDIR/daemon.log" 2>&1 &
     test_daemon_pid=$!
     wait_for_call 'browser.scope CPUQuota=800% AllowedCPUs=16-23'
     kill -TERM "$test_daemon_pid"
@@ -120,7 +114,8 @@ teardown() {
     [ "$(<"$group/cpu.max")" = '800000 100000' ]
     [ "$(<"$group/cpuset.cpus")" = 16-23 ]
     [[ ${tracked[app-bgload902.scope]} == 1 ]]
-    ! grep -Fq 'exiting.scope ' "$TEST_SYSTEMCTL_LOG"
+    run grep -F 'exiting.scope ' "$TEST_SYSTEMCTL_LOG"
+    [ "$status" -eq 1 ]
 }
 
 @test "status shows the live source protected units and current pressure-adjusted quota" {
@@ -128,7 +123,7 @@ teardown() {
     app app-steam-app42.scope
     app browser.scope
     set_pressure "$GAMESHIELD_CGROUP$TEST_APP/app-steam-app42.scope/cpu.pressure" 14.20
-    "$shield" run > "$BATS_TEST_TMPDIR/daemon.log" 2>&1 &
+    "$shield" run > "$TEST_TMPDIR/daemon.log" 2>&1 &
     test_daemon_pid=$!
     wait_for_call 'browser.scope CPUQuota=560%'
     for ((attempt=0; attempt<40; attempt++)); do
@@ -155,8 +150,8 @@ teardown() {
     tick
     grep -Fx 'browser.scope CPUQuota=400% AllowedCPUs=16-19' "$TEST_SYSTEMCTL_LOG"
     printf '0-15\n' > "$GAMESHIELD_CGROUP$TEST_APP/cpuset.cpus.effective"
-    tick > "$BATS_TEST_TMPDIR/tick.log" 2>&1
-    grep -F 'the selected background group has no available CPUs' "$BATS_TEST_TMPDIR/tick.log"
+    tick > "$TEST_TMPDIR/tick.log" 2>&1
+    grep -F 'the selected background group has no available CPUs' "$TEST_TMPDIR/tick.log"
     grep -Fx 'browser.scope CPUQuota=800%' "$TEST_SYSTEMCTL_LOG"
     printf '0-23\n' > "$GAMESHIELD_CGROUP$TEST_APP/cpuset.cpus.effective"
     printf '0-21\n' > "$TEST_CPU/online"
@@ -165,9 +160,8 @@ teardown() {
 }
 
 @test "startup rejects an empty background override intersection" {
-    export GAMESHIELD_BACKGROUND_CPUS=16-23
     printf '0-15\n' > "$GAMESHIELD_CGROUP$TEST_APP/cpuset.cpus.effective"
-    run "$shield" run --once
+    GAMESHIELD_BACKGROUND_CPUS=16-23 run "$shield" run --once
     [ "$status" -eq 1 ]
     [[ $output == *'background_cpus contains no available CPUs'* ]]
     [ ! -s "$TEST_SYSTEMCTL_LOG" ]
@@ -189,8 +183,7 @@ teardown() {
     run "$shield" status
     [ "$status" -eq 0 ]
     [[ $output == *'CPU split: ARM big.LITTLE'*'Background CPUs: 0-2'* ]]
-    export GAMESHIELD_BACKGROUND_CPUS=3
-    run "$shield" status
+    GAMESHIELD_BACKGROUND_CPUS=3 run "$shield" status
     [ "$status" -eq 0 ]
     [[ $output == *'CPU split: configuration override'*'Background CPUs: 3'* ]]
 }
@@ -246,7 +239,8 @@ teardown() {
     "$shield" run --once
     grep -Fx 'browser.scope CPUQuota=800%' "$TEST_SYSTEMCTL_LOG"
     grep -Fx 'browser.scope CPUQuota=' "$TEST_SYSTEMCTL_LOG"
-    ! grep -F AllowedCPUs "$TEST_SYSTEMCTL_LOG"
+    run grep -F AllowedCPUs "$TEST_SYSTEMCTL_LOG"
+    [ "$status" -eq 1 ]
 }
 
 @test "an older user manager is detected even after the binary has been upgraded" {
@@ -258,13 +252,15 @@ teardown() {
     [[ $output == *'AllowedCPUs requires systemd 244 or later'* ]]
     "$shield" run --once
     grep -Fx 'browser.scope CPUQuota=800%' "$TEST_SYSTEMCTL_LOG"
-    ! grep -F AllowedCPUs "$TEST_SYSTEMCTL_LOG"
+    run grep -F AllowedCPUs "$TEST_SYSTEMCTL_LOG"
+    [ "$status" -eq 1 ]
 }
 
 @test "staged install binds to graphical session and supports spaced paths" {
-    local root="$BATS_TEST_TMPDIR/stage" unit
+    command -v make >/dev/null || skip "make is unavailable"
+    local root="$TEST_TMPDIR/stage" unit
     make -C "$TEST_PROJECT" install "DESTDIR=$root" PREFIX=/usr 'BINDIR=/opt/Game Shield/bin' \
-        "SYSCONFDIR=$BATS_TEST_TMPDIR/System Config"
+        "SYSCONFDIR=$TEST_TMPDIR/System Config"
     unit=$root/usr/lib/systemd/user/gameshield.service
     grep -Fx 'PartOf=graphical-session.target' "$unit"
     grep -Fx 'After=graphical-session.target' "$unit"
@@ -273,7 +269,7 @@ teardown() {
     grep -Fx 'Restart=on-failure' "$unit"
     grep -Fx 'ExecStart="/opt/Game Shield/bin/gameshield" run' "$unit"
     grep -Fx 'ExecStopPost="/opt/Game Shield/bin/gameshield" release' "$unit"
-    local config_relative="$BATS_TEST_TMPDIR/System Config/xdg/gameshield/gameshield.conf"
+    local config_relative="$TEST_TMPDIR/System Config/xdg/gameshield/gameshield.conf"
     [ -f "$root$config_relative" ]
     mkdir -p "${config_relative%/*}"
     printf 'background_cpus=3-4\n' > "$config_relative"

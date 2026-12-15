@@ -2,24 +2,29 @@
 # SPDX-License-Identifier: GPL-3.0-only
 
 setup_fixture() {
-    local root=$BATS_TEST_TMPDIR
+    TEST_TMPDIR=${BATS_TEST_TMPDIR:-}
+    TEST_OWNS_TMPDIR=0
+    if [[ -z $TEST_TMPDIR ]]; then
+        TEST_TMPDIR=$(mktemp -d "${BATS_TMPDIR:-/tmp}/gameshield.XXXXXX") || return 1
+        TEST_OWNS_TMPDIR=1
+    fi
     TEST_PROJECT=$(cd "$BATS_TEST_DIRNAME/.." && pwd)
     export TEST_PROJECT
     export PATH="$BATS_TEST_DIRNAME/bin:$PATH"
-    export GAMESHIELD_SYSFS="$root/intel/sys"
-    export GAMESHIELD_PROC="$root/intel/proc"
-    export GAMESHIELD_CGROUP="$root/intel/cgroup"
-    export XDG_CONFIG_HOME="$root/config"
-    export XDG_RUNTIME_DIR="$root/runtime"
-    export TEST_SYSTEMCTL_LOG="$root/systemctl.log"
-    export TEST_SYSTEMCTL_INVENTORY="$root/inventory.log"
-    export TEST_SYSTEMCTL_UNITS="$root/units"
+    export GAMESHIELD_SYSFS="$TEST_TMPDIR/intel/sys"
+    export GAMESHIELD_PROC="$TEST_TMPDIR/intel/proc"
+    export GAMESHIELD_CGROUP="$TEST_TMPDIR/intel/cgroup"
+    export XDG_CONFIG_HOME="$TEST_TMPDIR/config"
+    export XDG_RUNTIME_DIR="$TEST_TMPDIR/runtime"
+    export TEST_SYSTEMCTL_LOG="$TEST_TMPDIR/systemctl.log"
+    export TEST_SYSTEMCTL_INVENTORY="$TEST_TMPDIR/inventory.log"
+    export TEST_SYSTEMCTL_UNITS="$TEST_TMPDIR/units"
     unset GAMESHIELD_INTERVAL GAMESHIELD_BACKGROUND_CPUS GAMESHIELD_CPU_QUOTA
     unset GAMESHIELD_ADAPTIVE GAMESHIELD_PSI_INTERVAL GAMESHIELD_PSI_HIGH GAMESHIELD_PSI_LOW
     unset GAMESHIELD_QUOTA_MIN GAMESHIELD_GAME_PROCESSES GAMESHIELD_EXCLUDE
     TEST_APP="/user.slice/user-$UID.slice/user@$UID.service/app.slice"
     TEST_CPU="$GAMESHIELD_SYSFS/devices/system/cpu"
-    cp -R "$BATS_TEST_DIRNAME/fixtures/intel" "$root/intel"
+    cp -R "$BATS_TEST_DIRNAME/fixtures/intel" "$TEST_TMPDIR/intel"
     mkdir -p "$GAMESHIELD_CGROUP$TEST_APP" "$XDG_CONFIG_HOME/gameshield" "$XDG_RUNTIME_DIR" \
         "$TEST_SYSTEMCTL_UNITS" "$GAMESHIELD_PROC/self"
     printf '0::%s\n' "$TEST_APP" > "$GAMESHIELD_PROC/self/cgroup"
@@ -29,6 +34,16 @@ setup_fixture() {
         > "$XDG_CONFIG_HOME/gameshield/gameshield.conf"
     : > "$TEST_SYSTEMCTL_LOG"
     : > "$TEST_SYSTEMCTL_INVENTORY"
+}
+
+teardown() {
+    if [[ -n ${test_daemon_pid:-} ]]; then
+        kill -TERM "$test_daemon_pid" 2>/dev/null || :
+        wait "$test_daemon_pid" 2>/dev/null || :
+    fi
+    if [[ ${TEST_OWNS_TMPDIR:-0} == 1 ]]; then
+        rm -rf -- "$TEST_TMPDIR"
+    fi
 }
 
 load_daemon() {
