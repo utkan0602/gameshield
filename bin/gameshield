@@ -1,0 +1,1369 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
+set -u
+shopt -s globstar nullglob
+export LC_ALL=C
+
+version=0.1.0
+sysconfdir='/etc'
+sysfs=${GAMESHIELD_SYSFS:-/sys}
+proc=${GAMESHIELD_PROC:-/proc}
+cgroup=${GAMESHIELD_CGROUP:-/sys/fs/cgroup}
+runtime=${XDG_RUNTIME_DIR:-/run/user/$UID}/gameshield
+manager_path=/user.slice/user-$UID.slice/user@$UID.service
+app_path=$manager_path/app.slice
+app_dir=${cgroup%/}$app_path
+state_file=$runtime/limited
+status_file=$runtime/status
+
+declare -gA config=(
+    [interval]=5 [background_cpus]='' [cpu_quota]='' [adaptive]=yes
+    [psi_interval]=2 [psi_high]=10 [psi_low]=3 [quota_min]=100%
+    [game_processes]='' [exclude]=''
+)
+declare -gA tracked=() applied=() applied_mask=() skipped=() downgraded=()
+declare -gA protected=() game_units=() unit_paths=() path_units=() targets=()
+declare -ga online=() available=() selected=() siblings=() uniform=() background=()
+declare -ga process_names=()
+cpuset=0
+systemd_release=0
+active=0
+game_found=0
+low_samples=0
+state_dirty=0
+stop_requested=0
+sleep_pid=''
+
+log() { printf 'gameshield: %s\n' "$*" >&2; }
+
+trim() {
+    trimmed=${1#"${1%%[![:space:]]*}"}
+    trimmed=${trimmed%"${trimmed##*[![:space:]]}"}
+}
+
+read_config() {
+    local file=$1 line key value line_number=0 trimmed
+    [[ -e $file ]] || return 0
+    if [[ ! -f $file || ! -r $file ]]; then
+        log "cannot read configuration $file"
+        return 1
+    fi
+    while IFS= read -r line || [[ -n $line ]]; do
+        ((++line_number))
+        trim "$line"
+        line=$trimmed
+        [[ -z $line || $line == '#'* ]] && continue
+        key=${line%%=*}
+        if [[ $line != *=* ]]; then
+            log "$file:$line_number: expected key=value"
+            continue
+        fi
+        trim "$key"
+        key=$trimmed
+        if [[ ! $key =~ ^[a-z_]+$ || ! ${config[$key]+known} ]]; then
+            log "$file:$line_number: unknown key '$key'"
+            continue
+        fi
+        value=${line#*=}
+        trim "$value"
+        config[$key]=$trimmed
+    done < "$file"
+}
+
+# Convert a percentage with up to two decimal places to hundredths.
+percent_value() {
+    local fraction
+    [[ $1 =~ ^([0-9]{1,3})(\.([0-9]{1,2}))?$ ]] || return 1
+    fraction=${BASH_REMATCH[3]}00
+    number=$((10#${BASH_REMATCH[1]} * 100 + 10#${fraction:0:2}))
+    ((number <= 10000))
+}
+
+load_config() {
+    local key variable value regex_status trimmed number max_quota
+    read_config "$sysconfdir/xdg/gameshield/gameshield.conf" || return 1
+    read_config "${XDG_CONFIG_HOME:-$HOME/.config}/gameshield/gameshield.conf" || return 1
+    for key in "${!config[@]}"; do
+        variable=GAMESHIELD_${key^^}
+        if [[ -v $variable ]]; then
+            config[$key]=${!variable}
+        fi
+    done
+    refresh_cpu_lists || return 1
+    max_quota=$((${#online[@]} * 100))
+    for key in interval psi_interval cpu_quota quota_min; do
+        value=${config[$key]}
+        [[ $key == cpu_quota && -z $value ]] && continue
+        [[ $key == *quota* ]] && value=${value%\%}
+        if [[ $key == *quota* ]] &&
+            { [[ ! $value =~ ^[0-9]{1,9}$ ]] || ((10#$value < 1 || 10#$value > max_quota)); }; then
+            log "$key must be an integer percentage from 1 to $max_quota"
+            return 1
+        fi
+        if [[ ! $value =~ ^[0-9]{1,9}$ ]] || ((10#$value == 0)); then
+            log "$key must be a positive integer"
+            return 1
+        fi
+        config[$key]=$((10#$value))
+    done
+    if [[ ${config[adaptive]} != yes && ${config[adaptive]} != no ]]; then
+        log "adaptive must be yes or no"
+        return 1
+    fi
+    if ! percent_value "${config[psi_high]}"; then
+        log "psi_high must be a percentage from 0 to 100"
+        return 1
+    fi
+    psi_high=$number
+    if ! percent_value "${config[psi_low]}" || ((number >= psi_high)); then
+        log "psi_low must be a percentage lower than psi_high"
+        return 1
+    fi
+    psi_low=$number
+    regex_status=0
+    [[ '' =~ ${config[exclude]} ]] || regex_status=$?
+    if ((regex_status == 2)); then
+        log "exclude must be a valid extended regular expression"
+        return 1
+    fi
+    IFS=, read -r -a process_names <<< "${config[game_processes]}"
+    for key in "${!process_names[@]}"; do
+        trim "${process_names[key]}"
+        process_names[key]=$trimmed
+        if ((${#trimmed} > 15)); then
+            log "game_processes entry '$trimmed' exceeds 15 bytes; use the truncated name in /proc/PID/comm"
+        fi
+    done
+}
+
+read_line() {
+    line=''
+    [[ -r $1 ]] && { IFS= read -r line < "$1" || [[ -n $line ]]; }
+}
+
+# Use a sparse indexed array so iterating CPU IDs always gives numeric order.
+parse_cpus() {
+    local list=$1 part first last cpu
+    local -a parts
+    local -n result=$2
+    local cpulist='^[0-9]{1,7}(-[0-9]{1,7})?(,[0-9]{1,7}(-[0-9]{1,7})?)*$'
+    result=()
+    [[ $list =~ $cpulist ]] || return 1
+    IFS=, read -r -a parts <<< "$list"
+    for part in "${parts[@]}"; do
+        first=$((10#${part%%-*}))
+        last=$((10#${part##*-}))
+        ((first <= last && last <= 1048575)) || return 1
+        for ((cpu=first; cpu<=last; cpu++)); do
+            result[cpu]=1
+        done
+    done
+}
+
+format_cpus() {
+    local start='' end='' cpu
+    local -n mask=$1
+    cpu_list=''
+    for cpu in "${!mask[@]}" ''; do
+        if [[ -n $start ]] && { [[ -z $cpu ]] || ((cpu != end + 1)); }; then
+            cpu_list+=${cpu_list:+,}$start
+            ((start != end)) && cpu_list+=-$end
+            start=''
+        fi
+        [[ -n $cpu ]] || break
+        start=${start:-$cpu}
+        end=$cpu
+    done
+}
+
+find_cores() {
+    local cpu sibling core line
+    local -a mask=()
+    siblings=()
+    for cpu in "${!online[@]}"; do
+        [[ ${siblings[cpu]+known} ]] && continue
+        core=$cpu
+        if read_line "$cpu_dir/cpu$cpu/topology/thread_siblings_list" && parse_cpus "$line" mask; then
+            for sibling in "${!mask[@]}"; do
+                [[ ${online[sibling]+present} ]] && siblings[sibling]=$core
+            done
+        fi
+        siblings[cpu]=$core
+    done
+}
+
+uniform_share() {
+    local count reserved cpu core
+    local -a cores=() seen=() reserved_cores=()
+    uniform=()
+    for cpu in "${!available[@]}"; do
+        core=${siblings[cpu]}
+        [[ ${seen[core]+known} ]] && continue
+        seen[core]=1
+        cores+=("$cpu")
+    done
+    count=${#cores[@]}
+    available_core_count=$count
+    ((count)) || return 0
+    if ((count == 1)); then
+        uniform[cores[0]]=1
+        return 0
+    fi
+    if ((count > 4)); then
+        reserved=$((count - 8))
+        ((reserved >= 2)) || reserved=2
+    else
+        reserved=2
+        ((count > 2)) || reserved=1
+    fi
+    for cpu in "${cores[@]:count-reserved}"; do
+        reserved_cores[siblings[cpu]]=1
+    done
+    for cpu in "${!available[@]}"; do
+        core=${siblings[cpu]}
+        [[ ${reserved_cores[core]+reserved} ]] && uniform[cpu]=1
+    done
+    return 0
+}
+
+select_lower_group() {
+    local attribute=$1 groups=$2 cpu line amount lowest='' scale
+    local -A sizes=()
+    local -a values=()
+    local -n topology=$3
+    for cpu in "${!topology[@]}"; do
+        if ! read_line "$cpu_dir/cpu$cpu/$attribute"; then
+            [[ ! ${online[cpu]+online} ]] || return 1
+            continue
+        fi
+        [[ $line =~ ^([0-9]{1,12})([KMG]?)$ ]] || return 1
+        amount=$((10#${BASH_REMATCH[1]}))
+        case ${BASH_REMATCH[2]} in
+            K) scale=1024 ;;
+            M) scale=1048576 ;;
+            G) scale=1073741824 ;;
+            *) scale=1 ;;
+        esac
+        # Cache sizes reported by Linux are small enough for integer arithmetic.
+        ((amount <= 9223372036854775807 / scale)) || return 1
+        amount=$((amount * scale))
+        sizes[$amount]=1
+        values[cpu]=$amount
+        if [[ -z $lowest ]] || ((amount < lowest)); then
+            lowest=$amount
+        fi
+    done
+    ((${#sizes[@]} > 1)) || return 1
+    if ((groups > 0 && ${#sizes[@]} != groups)); then
+        return 1
+    fi
+    for cpu in "${!values[@]}"; do
+        ((values[cpu] == lowest)) && selected[cpu]=1
+    done
+    return 0
+}
+
+refresh_cpu_lists() {
+    local line online_list effective_list cpu
+    local -a effective=()
+    cpu_dir=${sysfs%/}/devices/system/cpu
+    if ! read_line "$cpu_dir/online"; then
+        log "cannot read online CPUs from $cpu_dir/online"
+        return 1
+    fi
+    online_list=$line
+    effective_list=$online_list
+    if [[ -e $app_dir/cpuset.cpus.effective ]]; then
+        read_line "$app_dir/cpuset.cpus.effective" || line=''
+        effective_list=$line
+    fi
+    cpu_lists_changed=0
+    [[ ${cpu_lists_key:-} != "$online_list/$effective_list" ]] || return 0
+    if ! parse_cpus "$online_list" online; then
+        log "invalid online CPU list in $cpu_dir/online"
+        return 1
+    fi
+    if [[ -n $effective_list ]] && ! parse_cpus "$effective_list" effective; then
+        log "invalid CPU list in $app_dir/cpuset.cpus.effective"
+        return 1
+    fi
+    available=()
+    for cpu in "${!effective[@]}"; do
+        [[ ${online[cpu]+online} ]] && available[cpu]=1
+    done
+    cpu_lists_key=$online_list/$effective_list
+    cpu_lists_changed=1
+}
+
+detect_cpu_split() {
+    local cpu core line
+    local amd=0
+    local -a selected_cores=() hardware=()
+    find_cores
+    uniform_share
+    if [[ -r $proc/cpuinfo ]] && grep -Eq '^vendor_id[[:space:]]*:[[:space:]]*AuthenticAMD$' "$proc/cpuinfo"; then
+        amd=1
+    fi
+    if read_line "$cpu_dir/present"; then
+        parse_cpus "$line" hardware || hardware=()
+    fi
+    for cpu in "${!online[@]}"; do
+        hardware[cpu]=1
+    done
+    selected=()
+    if [[ -n ${config[background_cpus]} ]]; then
+        split_rule='configuration override'
+        if ! parse_cpus "${config[background_cpus]}" selected; then
+            log "background_cpus must be a CPU list such as 0-3,8-11"
+            return 1
+        fi
+    elif [[ -r $sysfs/devices/cpu_core/cpus && -r $sysfs/devices/cpu_atom/cpus ]] &&
+        { read_line "$sysfs/devices/cpu_atom/cpus" || :; } &&
+        { [[ -z $line ]] || parse_cpus "$line" selected; }; then
+        split_rule='Intel hybrid'
+    elif select_lower_group cpu_capacity 0 hardware; then
+        split_rule='ARM big.LITTLE'
+    elif ((amd)) && select_lower_group cache/index3/size 0 hardware; then
+        split_rule='AMD X3D'
+    elif ((amd)) && select_lower_group cpufreq/cpuinfo_max_freq 2 hardware; then
+        split_rule='mixed Zen 5/5c'
+    else
+        split_rule='uniform cores'
+        if ((available_core_count > 4)); then
+            for cpu in "${!uniform[@]}"; do
+                selected[cpu]=1
+            done
+        fi
+    fi
+    for cpu in "${!available[@]}"; do
+        [[ ${selected[cpu]+chosen} ]] && selected_cores[siblings[cpu]]=1
+    done
+    background=()
+    for cpu in "${!available[@]}"; do
+        core=${siblings[cpu]}
+        [[ ${selected_cores[core]+chosen} ]] && background[cpu]=1
+    done
+    format_cpus background
+    background_list=$cpu_list
+}
+
+read_controllers() {
+    local line=''
+    read_line "${cgroup%/}$manager_path/cgroup.controllers" || :
+    controllers=$line
+    cpuset=0
+    if ((systemd_release < 244)); then
+        cpuset_reason='AllowedCPUs requires systemd 244 or later'
+    elif [[ " $controllers " != *' cpuset '* ]]; then
+        cpuset_reason='cpuset is not delegated'
+    else
+        cpuset=1
+        cpuset_reason=''
+    fi
+}
+
+session_limits() {
+    local previous_start=${starting_quota:-0} previous_quota=${quota:-0}
+    session_mask=''
+    mask_reason=$cpuset_reason
+    quota_ceiling=$((${#background[@]} * 100))
+    if ((quota_ceiling == 0)); then
+        quota_ceiling=$((${#uniform[@]} * 100))
+        ((quota_ceiling)) || quota_ceiling=100
+    fi
+    if [[ -z $background_list ]]; then
+        mask_reason='the selected background group has no available CPUs'
+        [[ $split_rule != 'uniform cores' ]] || mask_reason='uniform core topology has four or fewer available cores'
+    elif ((cpuset)); then
+        session_mask=$background_list
+    fi
+    starting_quota=${config[cpu_quota]:-$quota_ceiling}
+    quota_floor=${config[quota_min]}
+    ((quota_floor <= quota_ceiling)) || quota_floor=$quota_ceiling
+    quota=$starting_quota
+    if ((active && previous_quota != previous_start)) && [[ -z ${config[cpu_quota]} ]]; then
+        quota=$previous_quota
+        ((quota <= quota_ceiling)) || quota=$quota_ceiling
+        ((quota >= quota_floor)) || quota=$quota_floor
+    fi
+    return 0
+}
+
+platform_version() {
+    local output
+    output=$(systemctl --version 2>/dev/null) || return 1
+    systemd_version=${output%%$'\n'*}
+    [[ $systemd_version =~ ^systemd[[:space:]]([0-9]{1,6})([^0-9]|$) ]] || return 1
+    systemd_release=$((10#${BASH_REMATCH[1]}))
+}
+
+user_manager_available() {
+    local manager_version
+    manager_version=$(systemctl --user show --property=Version --value 2>/dev/null) || return 1
+    if [[ $manager_version =~ ^([0-9]{1,6})([^0-9]|$) ]]; then
+        systemd_release=$((10#${BASH_REMATCH[1]}))
+    fi
+}
+
+valid_unit() {
+    local name_pattern='^[a-zA-Z0-9_.:@\\-]+\.(scope|service)$'
+    [[ $1 =~ $name_pattern ]]
+}
+
+valid_manual_unit() {
+    local slice_pattern='^[a-zA-Z0-9_.:@\\-]+\.slice$'
+    valid_unit "$1" || [[ $1 =~ $slice_pattern ]]
+}
+
+excluded_unit() {
+    local name='' rest=${1,,} prefix byte char escape='^([^\\]*)\\x([[:xdigit:]]{2})'
+    local desktop='gnome[-.]shell|mutter|plasma[^-_.:@]*|kwin|sway|hyprland|wayfire|river|labwc|weston|xfce4-session|xfwm4|cinnamon|mate-session|budgie|lxqt-session|xwayland|xdg-desktop-portal[^-_.:@]*|at-spi[0-9]*|dbus[-._]broker|dbus'
+    local default_exclude="(^|[-_.:@])(steam(webhelper)?|portal|pipewire|wireplumber|pulseaudio|obs(project)?|gamescope|$desktop)(\$|[-_.:@])"
+    while [[ $rest =~ $escape ]]; do
+        prefix=${BASH_REMATCH[1]}
+        byte=${BASH_REMATCH[2]}
+        printf -v char '%b' "\\x$byte"
+        name+=$prefix$char
+        rest=${rest#"${BASH_REMATCH[0]}"}
+    done
+    name+=$rest
+    [[ $1 == gameshield.service || $name =~ $default_exclude ]] ||
+        { [[ -n ${config[exclude]} ]] && [[ $1 =~ ${config[exclude]} ]]; }
+}
+
+valid_cgroup_path() {
+    [[ $1 == /* && $1 != *//* && $1 != *$'\n'* &&
+        $1/ != *'/../'* && $1/ != *'/./'* && ( $1 == / || $1 != */ ) ]]
+}
+
+in_app_slice() {
+    [[ $1 == "$app_path/"* ]]
+}
+
+protect_path() {
+    local path=$1
+    while [[ -n $path ]]; do
+        protected["$path"]=1
+        path=${path%/*}
+    done
+    protected[/]=1
+}
+
+path_is_protected() {
+    [[ ${protected[$1]+protected} || ( -n $manual_tree && $1 == "$manual_tree"* ) ]]
+}
+
+protect_game_path() {
+    local path=$1
+    protect_path "$path"
+    while in_app_slice "$path"; do
+        if [[ ${path_units[$path]+unit} ]]; then
+            game_units["$path"]=1
+            return
+        fi
+        path=${path%/*}
+    done
+    system_pressure=1
+}
+
+read_process_cgroup() {
+    local hierarchy controllers_field candidate
+    path=''
+    [[ -f $1/cgroup && -r $1/cgroup ]] || return 1
+    while IFS=: read -r hierarchy controllers_field candidate; do
+        if [[ $hierarchy == 0 && -z $controllers_field ]] && valid_cgroup_path "$candidate"; then
+            path=$candidate
+            [[ -d ${cgroup%/}$path ]]
+            return
+        fi
+    done 2>/dev/null < "$1/cgroup"
+    return 1
+}
+
+record_unit() {
+    if valid_unit "$1" && valid_cgroup_path "$2"; then
+        unit_paths[$1]=$2
+        path_units["$2"]=$1
+    fi
+}
+
+scan_units() {
+    local listing details unit _rest key value id='' group=''
+    local -a units=()
+    unit_paths=()
+    path_units=()
+    listing=$(systemctl --user list-units --type=service,scope --state=active --plain --no-legend) || return 1
+    while read -r unit _rest; do
+        valid_unit "$unit" && units+=("$unit")
+    done <<< "$listing"
+    ((${#units[@]})) || return 0
+    details=$(systemctl --user show -p Id -p ControlGroup -- "${units[@]}") || return 1
+    while IFS='=' read -r key value; do
+        case $key in
+            Id) id=$value ;;
+            ControlGroup) group=$value ;;
+            '')
+                record_unit "$id" "$group"
+                id=''
+                group=''
+                ;;
+        esac
+    done <<< "$details"$'\n'
+}
+
+process_matches() {
+    local pid_dir=$1 name entry line
+    if ((${#process_names[@]})) && read_line "$pid_dir/comm"; then
+        for name in "${process_names[@]}"; do
+            [[ -n $name && $line == "$name" ]] && return 0
+        done
+    fi
+    [[ -r $pid_dir/environ ]] || return 1
+    while IFS= read -r -d '' entry; do
+        if [[ $entry =~ ^Steam(AppId|GameId)=0*[1-9][0-9]*$ ]]; then
+            return 0
+        fi
+    done 2>/dev/null < "$pid_dir/environ"
+    return 1
+}
+
+is_user_process() {
+    local field real_uid effective_uid _other
+    # Non-dumpable processes can have root-owned proc directories.
+    if [[ -r $1/status ]]; then
+        while read -r field real_uid effective_uid _other; do
+            if [[ $field == Uid: ]]; then
+                [[ $real_uid == "$UID" || $effective_uid == "$UID" ]]
+                return
+            fi
+        done 2>/dev/null < "$1/status"
+    fi
+    [[ -O $1 ]]
+}
+
+process_start() {
+    local line
+    local -a fields
+    read_line "$1/stat" || return 1
+    read -r -a fields <<< "${line##*) }"
+    [[ ${fields[19]:-} =~ ^[0-9]+$ ]] || return 1
+    printf '%s' "${fields[19]}"
+}
+
+manual_target() (
+    local kind='' target='' start extra current details key value id='' path='' group='' state='' load=''
+    [[ -f $runtime/manual ]] || return 1
+    # Serialize expiry with replacements from on and off.
+    local manual_lock
+    exec {manual_lock}>> "$runtime/manual.lock" && flock -n "$manual_lock" || return 2
+    [[ -f $runtime/manual ]] || return 1
+    [[ -r $runtime/manual ]] || return 2
+    read -r kind target start extra < "$runtime/manual" || :
+    case $kind in
+        --pid)
+            if [[ $target =~ ^[1-9][0-9]*$ && $start =~ ^[0-9]+$ &&
+                -z $extra && -d $proc/$target ]] && is_user_process "$proc/$target"; then
+                current=$(process_start "$proc/$target") || return 2
+                if [[ $current == "$start" ]]; then
+                    if ! read_process_cgroup "$proc/$target"; then
+                        printf '%s\n' "$path"
+                        return 2
+                    fi
+                    printf '%s\n' "$path"
+                    return
+                fi
+            fi
+            ;;
+        --unit)
+            if valid_manual_unit "$target"; then
+                if [[ ${unit_paths[$target]+active} ]]; then
+                    id=$target
+                    group=${unit_paths[$target]}
+                else
+                    details=$(systemctl --user show -p Id -p ActiveState -p LoadState -p ControlGroup -- "$target" 2>/dev/null) || :
+                    while IFS='=' read -r key value; do
+                        case $key in
+                            Id) id=$value ;;
+                            ActiveState) state=$value ;;
+                            LoadState) load=$value ;;
+                            ControlGroup) group=$value ;;
+                        esac
+                    done <<< "$details"
+                    case $load/$state in
+                        not-found/*) group='' ;;
+                        */active|*/reloading|*/refreshing) ;;
+                        */inactive|*/failed) group='' ;;
+                        *) return 2 ;;
+                    esac
+                fi
+                if [[ -n $group ]] || [[ $state == active || $state == reloading || $state == refreshing ]]; then
+                    valid_cgroup_path "$group" && [[ -d ${cgroup%/}$group ]] || return 2
+                    valid_manual_unit "$id" || return 2
+                    printf '%s\n%s\n' "$group" "$id"
+                    return
+                fi
+            fi
+            ;;
+    esac
+    rm -f -- "$runtime/manual" || return 2
+    return 1
+)
+
+discover() {
+    local unit path pid_dir result manual
+    local -a sources=()
+    protected=()
+    game_units=()
+    targets=()
+    game_found=0
+    game_source=none
+    manual_unit=''
+    manual_tree=''
+    system_pressure=0
+    ambiguous=0
+    # A transient unit can disappear between list-units and show.
+    if ! scan_units && ! scan_units; then
+        log "cannot enumerate active user units; keeping existing limits"
+        return 1
+    fi
+    if read_process_cgroup "$proc/self"; then
+        protect_path "$path"
+    else
+        ambiguous=1
+    fi
+    for unit in "${!unit_paths[@]}"; do
+        path=${unit_paths[$unit]}
+        if [[ $unit =~ ^app-steam-app[0-9]+\.scope$ ]] && in_app_slice "$path"; then
+            [[ ${sources[0]:-} == steam ]] || sources+=(steam)
+            protect_game_path "$path"
+        elif excluded_unit "$unit"; then
+            protect_path "$path"
+        fi
+    done
+    for pid_dir in "$proc"/[0-9]*; do
+        [[ -d $pid_dir && ${pid_dir##*/} =~ ^[0-9]+$ ]] && is_user_process "$pid_dir" || continue
+        process_matches "$pid_dir" || continue
+        if ((${#sources[@]} == 0)) || [[ ${sources[-1]} != process ]]; then
+            sources+=(process)
+        fi
+        if read_process_cgroup "$pid_dir"; then
+            protect_game_path "$path"
+        else
+            [[ -z $path ]] || protect_path "$path"
+            ambiguous=1
+        fi
+    done
+    if manual=$(manual_target); then
+        path=${manual%%$'\n'*}
+        if [[ $manual == *$'\n'* ]]; then
+            manual_unit=${manual#*$'\n'}
+            manual_tree=${path%/}/
+        fi
+        sources+=(manual)
+        protect_game_path "$path"
+    else
+        result=$?
+        if ((result == 2)); then
+            sources+=(manual)
+            [[ -z $manual ]] || protect_path "$manual"
+            ambiguous=1
+        fi
+    fi
+    if ((${#sources[@]})); then
+        game_found=1
+        game_source=$(IFS=,; printf '%s' "${sources[*]}")
+    fi
+    for unit in "${!unit_paths[@]}"; do
+        path=${unit_paths[$unit]}
+        if in_app_slice "$path" && ! path_is_protected "$path"; then
+            targets[$unit]=$path
+        fi
+    done
+}
+
+prepare_runtime() {
+    umask 077
+    mkdir -p -- "$runtime"
+}
+
+load_state() {
+    local unit mask
+    [[ -e $state_file ]] || return 0
+    if [[ ! -f $state_file || ! -r $state_file ]]; then
+        log "cannot read $state_file"
+        return 1
+    fi
+    while IFS=$'\t' read -r unit mask || [[ -n $unit ]]; do
+        valid_unit "$unit" || continue
+        [[ $mask == 0 || $mask == 1 ]] || mask=$cpuset
+        tracked[$unit]=$mask
+    done < "$state_file"
+}
+
+write_state() {
+    local temporary unit written=1
+    if ((${#tracked[@]} == 0)); then
+        rm -f -- "$state_file"
+        return
+    fi
+    temporary=$(mktemp -- "$runtime/limited.XXXXXXXX") || return 1
+    if {
+        for unit in "${!tracked[@]}"; do
+            printf '%s\t%s\n' "$unit" "${tracked[$unit]}" || { written=0; break; }
+        done
+    } > "$temporary" && ((written)) && mv -fT -- "$temporary" "$state_file"; then
+        return 0
+    fi
+    rm -f -- "$temporary"
+    return 1
+}
+
+save_state() {
+    state_dirty=1
+    if write_state; then
+        state_dirty=0
+        return 0
+    fi
+    log "could not update $state_file; will retry"
+    return 1
+}
+
+set_limits() {
+    local unit=$1
+    shift
+    systemctl --user set-property --runtime -- "$unit" "$@" >/dev/null 2>&1
+}
+
+quota_is_set() {
+    local line expected
+    read_line "${cgroup%/}$1/cpu.max" &&
+        [[ $line =~ ^([1-9][0-9]{0,12})[[:space:]]([1-9][0-9]{0,6})$ ]] || return 1
+    if (($# == 2)); then
+        # systemd rounds down to microseconds and enforces the kernel's 1 ms minimum.
+        expected=$(($2 * ${BASH_REMATCH[2]} / 100))
+        ((expected >= 1000)) || expected=1000
+        ((BASH_REMATCH[1] == expected))
+    fi
+}
+
+mask_is_set() {
+    local group=${cgroup%/}$1 line cpu cpu_list
+    local -a requested=() effective=()
+    read_line "$group/cpuset.cpus" && parse_cpus "$line" requested || return 1
+    format_cpus requested
+    [[ $cpu_list == "$session_mask" ]] || return 1
+    read_line "$group/cpuset.cpus.effective" && parse_cpus "$line" effective || return 1
+    for cpu in "${!effective[@]}"; do
+        [[ ${requested[cpu]+requested} ]] || return 1
+    done
+}
+
+release_mask_is_clear() {
+    local file=${cgroup%/}$1/cpuset.cpus line
+    [[ -e $file ]] || return 0
+    [[ -r $file ]] || return 1
+    read_line "$file" || :
+    [[ -z $line ]]
+}
+
+release_unit() {
+    local unit=$1 path=${unit_paths[$1]:-} result file line cgroup_known=1
+    local -a properties=(CPUQuota=)
+    [[ ${tracked[$unit]} != 1 ]] || properties+=(AllowedCPUs=)
+    if [[ -z $path ]]; then
+        path=$(systemctl --user show -p ControlGroup --value -- "$unit" 2>/dev/null) || cgroup_known=0
+    fi
+    if set_limits "$unit" "${properties[@]}"; then
+        if ((!cgroup_known)) &&
+            ! path=$(systemctl --user show -p ControlGroup --value -- "$unit" 2>/dev/null); then
+            log "could not verify cgroup cleanup for $unit; will retry"
+            return 1
+        fi
+        if valid_cgroup_path "$path"; then
+            file=${cgroup%/}$path/cpu.max
+            if { [[ -e $file ]] && { ! read_line "$file" || [[ $line != 'max '* ]]; }; } ||
+                { [[ ${tracked[$unit]} == 1 ]] && ! release_mask_is_clear "$path"; }; then
+                log "limits still present in the cgroup for $unit; will retry"
+                return 1
+            fi
+        fi
+        log "released $unit"
+    else
+        result=$(systemctl --user show -p LoadState --value -- "$unit" 2>/dev/null) || :
+        if [[ $result != not-found ]]; then
+            log "could not release $unit; will retry"
+            return 1
+        fi
+    fi
+    unset 'tracked[$unit]' 'applied[$unit]' 'applied_mask[$unit]'
+    state_dirty=1
+}
+
+release_all() {
+    local unit
+    for unit in "${!tracked[@]}"; do
+        release_unit "$unit" || :
+    done
+    if ((state_dirty)); then
+        save_state || return 1
+    fi
+    ((${#tracked[@]} == 0))
+}
+
+preflight_limits() {
+    local unit=$1 path=$2 details key value quota_seen=0 line
+    details=$(systemctl --user show -p AllowedCPUs -p CPUQuotaPerSecUSec -- "$unit") || return 1
+    while IFS='=' read -r key value; do
+        case $key in
+            AllowedCPUs)
+                [[ -z $value ]] || return 2
+                ;;
+            CPUQuotaPerSecUSec)
+                [[ -z $value || $value == infinity ]] || return 2
+                quota_seen=1
+                ;;
+        esac
+    done <<< "$details"
+    # Also honor limits written directly to the cgroup.
+    quota_is_set "$path" && return 2
+    if read_line "${cgroup%/}$path/cpuset.cpus" && [[ -n $line ]]; then
+        return 2
+    fi
+    ((quota_seen))
+}
+
+apply_limits() {
+    local unit=$1 path=$2 flag=0 result
+    local -a properties=(CPUQuota="$quota%")
+    if preflight_limits "$unit" "$path"; then
+        :
+    else
+        result=$?
+        if ((result == 2)); then
+            log "skipping $unit because it already has CPU limits"
+            skipped[$unit]=1
+        else
+            log "cannot read existing CPU limits for $unit; will retry"
+        fi
+        return 0
+    fi
+    if [[ -n $session_mask && ${downgraded[$unit]:-} != "$session_mask" ]]; then
+        flag=1
+        properties+=(AllowedCPUs="$session_mask")
+    fi
+    tracked[$unit]=$flag
+    if ! save_state; then
+        unset 'tracked[$unit]'
+        return 1
+    fi
+    if ! set_limits "$unit" "${properties[@]}" || ! quota_is_set "$path" "$quota"; then
+        log "could not apply CPU limits for $unit; rolling back"
+        release_unit "$unit" || :
+        if ((state_dirty)); then
+            save_state || return 1
+        fi
+        return 0
+    fi
+    if ((flag)) && ! mask_is_set "$path"; then
+        log "AllowedCPUs was ineffective for $unit; keeping CPU quota only"
+        downgraded[$unit]=$session_mask
+        if set_limits "$unit" AllowedCPUs= && release_mask_is_clear "$path"; then
+            tracked[$unit]=0
+            # An older on-disk entry can safely reset both properties.
+            save_state || :
+        else
+            log "could not clear AllowedCPUs for $unit; rolling back"
+            release_unit "$unit" || :
+            if ((state_dirty)); then
+                save_state || return 1
+            fi
+            return 0
+        fi
+    fi
+    applied[$unit]=$quota
+    applied_mask[$unit]=$session_mask
+    log "limited $unit"
+}
+
+sync_limits() {
+    local unit path
+    for unit in "${!tracked[@]}"; do
+        path=${unit_paths[$unit]:-}
+        if ((ambiguous)); then
+            [[ -n $path ]] && path_is_protected "$path" || continue
+        elif [[ ${targets[$unit]+target} && ${applied[$unit]+applied} &&
+            ${applied_mask[$unit]} == "$session_mask" ]]; then
+            continue
+        fi
+        release_unit "$unit" || :
+    done
+    if ((state_dirty)); then
+        save_state || return 0
+    fi
+    ((ambiguous == 0)) || return 0
+    for unit in "${!targets[@]}"; do
+        ((stop_requested == 0)) || break
+        [[ ${skipped[$unit]+skipped} ]] && continue
+        if [[ ! ${tracked[$unit]+tracked} ]]; then
+            apply_limits "$unit" "${targets[$unit]}" || return 0
+        elif [[ ${applied[$unit]+applied} && ${applied_mask[$unit]} == "$session_mask" &&
+            ${applied[$unit]} != "$quota" ]]; then
+            if set_limits "$unit" CPUQuota="$quota%" && quota_is_set "${targets[$unit]}" "$quota"; then
+                applied[$unit]=$quota
+            else
+                log "could not adjust CPU quota for $unit; will retry"
+            fi
+        fi
+    done
+}
+
+configure_selection() {
+    detect_cpu_split || return 1
+    if [[ -n ${config[background_cpus]} && -z $background_list ]]; then
+        log "background_cpus contains no available CPUs"
+        return 1
+    fi
+    read_controllers
+    session_limits
+}
+
+tick() {
+    local previous_reason=$mask_reason was_active=$active
+    if ((state_dirty)); then
+        save_state || :
+    fi
+    if ! discover; then
+        return 0
+    fi
+    refresh_cpu_lists || return 1
+    if ((cpu_lists_changed)); then
+        detect_cpu_split || return 1
+    fi
+    read_controllers
+    if ((!game_found)); then
+        active=0
+        session_limits
+        skipped=()
+        downgraded=()
+        last_pressure=''
+        release_all || :
+        publish_status
+        return 0
+    fi
+    session_limits
+    if [[ -n $mask_reason ]] && { ((!active)) || [[ $mask_reason != "$previous_reason" ]]; }; then
+        log "using CPU quota only: $mask_reason"
+    fi
+    if ((!active)); then
+        active=1
+        low_samples=0
+        next_psi=$SECONDS
+    fi
+    if ((SECONDS >= next_psi)); then
+        if ((ambiguous)) || ! sample_pressure; then
+            low_samples=0
+        else
+            last_pressure=$pressure_text
+            if ((was_active)); then
+                adapt_quota
+            fi
+        fi
+        next_psi=$((SECONDS + config[psi_interval]))
+    fi
+    sync_limits
+    publish_status
+}
+
+read_pressure() {
+    local kind value _rest number
+    [[ -r $1 ]] || return 1
+    while read -r kind value _rest; do
+        if [[ $kind == some && $value == avg10=* ]] && percent_value "${value#avg10=}"; then
+            pressure_text=${value#avg10=}
+            pressure_value=$number
+            return 0
+        fi
+    done 2>/dev/null < "$1"
+    return 1
+}
+
+sample_pressure() {
+    local path highest=-1 text=''
+    if ((system_pressure)) && read_pressure "$proc/pressure/cpu"; then
+        highest=$pressure_value
+        text=$pressure_text
+    fi
+    for path in "${!game_units[@]}"; do
+        if read_pressure "${cgroup%/}$path/cpu.pressure" && ((pressure_value > highest)); then
+            highest=$pressure_value
+            text=$pressure_text
+        fi
+    done
+    pressure_value=$highest
+    pressure_text=$text
+    ((highest >= 0))
+}
+
+adapt_quota() {
+    local next=$quota difference
+    [[ ${config[adaptive]} == yes && -z ${config[cpu_quota]} ]] || return 0
+    if ((pressure_value > psi_high)); then
+        low_samples=0
+        next=$((quota * 7 / 10))
+        ((next >= quota_floor)) || next=$quota_floor
+    elif ((pressure_value < psi_low)); then
+        ((++low_samples))
+        if ((low_samples >= 3)); then
+            low_samples=0
+            next=$((quota * 5 / 4))
+            ((next <= quota_ceiling)) || next=$quota_ceiling
+        fi
+    else
+        low_samples=0
+    fi
+    difference=$((next - quota))
+    ((difference >= 0)) || difference=$((-difference))
+    if ((difference * 10 >= quota)); then
+        log "quota $quota% -> $next% (game psi $pressure_text%)"
+        quota=$next
+    fi
+}
+
+claim_run_lock() {
+    local result
+    if ! exec {run_lock}>> "$runtime/lock"; then
+        log "cannot open $runtime/lock"
+        return 1
+    fi
+    if flock -n -E 75 "$run_lock"; then
+        return 0
+    else
+        result=$?
+    fi
+    if ((result == 75)); then
+        log "another daemon is already running or releasing limits"
+    else
+        log "cannot lock $runtime/lock"
+    fi
+    return 1
+}
+
+check_platform() {
+    if ! platform_version; then
+        log "systemd is required"
+        return 1
+    fi
+    if [[ ! -f $cgroup/cgroup.controllers ]]; then
+        log "cgroup v2 is required"
+        return 1
+    fi
+    if ! user_manager_available; then
+        log "cannot reach the systemd user manager; run from a systemd user session"
+        return 1
+    fi
+}
+
+request_stop() {
+    stop_requested=1
+    [[ -z $sleep_pid ]] || kill "$sleep_pid" 2>/dev/null || :
+}
+
+release_with_retries() {
+    local attempt
+    for attempt in 1 2 3; do
+        release_all && return 0
+        if ((attempt < 3)); then
+            sleep 1
+        fi
+    done
+    log "cleanup incomplete; run gameshield release to retry"
+    return 1
+}
+
+open_runtime() {
+    check_platform && prepare_runtime && claim_run_lock || return 1
+    rm -f -- "$status_file" || return 1
+    read_controllers
+    load_state
+}
+
+run_daemon() {
+    local once=$1 wake delay result=0
+    trap request_stop TERM INT
+    open_runtime || return 1
+    release_with_retries || return 1
+    ((stop_requested == 0)) || return 0
+    load_config && configure_selection || return 1
+    while ((!stop_requested)); do
+        wake=$((SECONDS + config[interval]))
+        if ! tick; then
+            result=1
+            break
+        fi
+        ((once || stop_requested)) && break
+        if ((active)) && [[ ${config[adaptive]} == yes && -z ${config[cpu_quota]} ]]; then
+            ((wake <= next_psi)) || wake=$next_psi
+        fi
+        delay=$((wake - SECONDS))
+        if ((delay > 0)); then
+            sleep "$delay" {run_lock}>&- &
+            sleep_pid=$!
+            if ((stop_requested)); then
+                request_stop
+            fi
+            wait "$sleep_pid" 2>/dev/null || :
+            sleep_pid=''
+        fi
+    done
+    release_with_retries || result=1
+    rm -f -- "$status_file" || result=1
+    return "$result"
+}
+
+release_command() {
+    open_runtime && release_with_retries
+}
+
+print_topology() {
+    printf 'CPU split: %s\nBackground CPUs: %s\n' "$split_rule" "${background_list:-none}"
+    printf 'Delegated controllers: %s\n' "${controllers:-none}"
+    printf 'AllowedCPUs: %s\nStarting CPU quota per unit: %s%%\n' "${session_mask:-quota only}" "$starting_quota"
+}
+
+print_units() {
+    local entries sorted
+    printf '%s\n' "$1"
+    shift
+    if (($#)); then
+        printf -v entries '  %s\n' "$@"
+        if sorted=$(sort <<< "${entries%$'\n'}") && [[ -n $sorted ]]; then
+            printf '%s\n' "$sorted"
+        else
+            printf '%s' "$entries"
+        fi
+    else
+        printf '  none\n'
+    fi
+}
+
+print_status() {
+    local unit path mode='quota only' current_quota=none game_active=no with_mask=0 quota_only=0
+    local pressure=${last_pressure:+$last_pressure%}
+    local -A protected_units=()
+    print_topology
+    if ((active)); then
+        game_active=yes
+        current_quota=$quota%
+        if [[ -n $session_mask ]]; then
+            mode='CPU placement and quota'
+            for unit in "${!applied[@]}"; do
+                if [[ ${tracked[$unit]} == 0 ]]; then
+                    quota_only=1
+                else
+                    with_mask=1
+                fi
+            done
+            if ((quota_only)); then
+                mode='quota only'
+                if ((with_mask)); then
+                    mode='CPU placement where effective and quota'
+                fi
+            fi
+        fi
+    fi
+    for unit in "${!unit_paths[@]}"; do
+        if path_is_protected "${unit_paths[$unit]}"; then
+            protected_units[$unit]=1
+        fi
+    done
+    for path in "${!protected[@]}"; do
+        unit=${path##*/}
+        if [[ $path == "$manager_path" || $unit == *.slice ]] && valid_manual_unit "$unit"; then
+            protected_units[$unit]=1
+        fi
+    done
+    if [[ -n $manual_unit ]]; then
+        protected_units[$manual_unit]=1
+    fi
+    printf 'Game active: %s\nGame source: %s\nMode: %s\n' "$game_active" "$game_source" "$mode"
+    printf 'Current CPU quota per unit: %s\nLast CPU pressure: %s\n' "$current_quota" "${pressure:-none}"
+    print_units 'Protected units:' "${!protected_units[@]}"
+    print_units 'Tracked units:' "${!tracked[@]}"
+}
+
+publish_status() {
+    local temporary
+    if temporary=$(mktemp -- "$runtime/status.XXXXXXXX"); then
+        if print_status > "$temporary" && mv -fT -- "$temporary" "$status_file"; then
+            return 0
+        fi
+        rm -f -- "$temporary"
+    fi
+    log "could not update $status_file"
+}
+
+status() {
+    local status_lock
+    if [[ -f $status_file && -f $runtime/lock ]] && exec {status_lock}< "$runtime/lock"; then
+        if flock -s -n -E 75 "$status_lock"; then
+            exec {status_lock}>&-
+        else
+            local lock_status=$?
+            exec {status_lock}>&-
+            if ((lock_status == 75)) && cat -- "$status_file" 2>/dev/null; then
+                return 0
+            fi
+        fi
+    fi
+    platform_version || :
+    load_config && configure_selection || return 1
+    print_topology
+}
+
+doctor() {
+    local failures=0 dir psi_available=0
+    if [[ -f $cgroup/cgroup.controllers ]]; then
+        printf 'PASS cgroup v2 is mounted at %s\n' "$cgroup"
+    else
+        printf 'FAIL cgroup v2 is unavailable. Boot with the unified cgroup hierarchy.\n'
+        failures=1
+    fi
+    if platform_version; then
+        printf 'PASS %s\n' "$systemd_version"
+    else
+        printf 'FAIL systemd is unavailable. Use a distribution booted with systemd.\n'
+        failures=1
+    fi
+    if user_manager_available; then
+        printf 'PASS systemd user manager is reachable\n'
+    else
+        printf 'FAIL systemd user manager is unreachable. Run from a logged-in systemd user session.\n'
+        failures=1
+    fi
+    read_controllers
+    if ((cpuset)); then
+        printf 'PASS delegated controllers: %s\n' "$controllers"
+    else
+        printf 'WARN %s. Using CPU quota only. Delegated controllers: %s.\n' "$cpuset_reason" "${controllers:-none}"
+    fi
+    if [[ " $controllers " != *' cpu '* ]]; then
+        printf 'WARN cpu is not delegated. CPU quota requires the cpu controller.\n'
+    fi
+    if [[ " $controllers " != *' cpuset '* || " $controllers " != *' cpu '* ]]; then
+        printf '     Add /etc/systemd/system/user@.service.d/delegate.conf:\n'
+        printf '     [Service]\n     Delegate=cpu cpuset io memory pids\n'
+        printf '     Reload the system manager and reboot to start a newly delegated user manager.\n'
+    fi
+    if load_config && configure_selection; then
+        printf 'PASS CPU split: %s (background: %s)\n' "$split_rule" "${background_list:-none}"
+        if [[ -z $background_list ]]; then
+            printf 'WARN %s. Using CPU quota only.\n' "$mask_reason"
+        fi
+    else
+        printf 'FAIL CPU split is unavailable. Check the online CPU list and background_cpus.\n'
+        failures=1
+    fi
+    if [[ -d $app_dir ]]; then
+        printf 'PASS app.slice exists at %s\n' "$app_dir"
+    else
+        printf 'WARN app.slice is absent. Launch an application in the systemd user session.\n'
+    fi
+    if read_pressure "$proc/pressure/cpu"; then
+        psi_available=1
+    else
+        for dir in "$app_dir"/**/cpu.pressure; do
+            if read_pressure "$dir"; then
+                psi_available=1
+                break
+            fi
+        done
+    fi
+    if ((psi_available)); then
+        printf 'PASS CPU pressure (PSI) is available\n'
+    else
+        printf 'WARN CPU pressure (PSI) is unavailable. Enable kernel PSI (psi=1) for adaptive quota.\n'
+    fi
+    return "$failures"
+}
+
+set_manual() (
+    local kind=$1 target=${2:-} start='' temporary manual_lock
+    case $kind in
+        --pid)
+            [[ $target =~ ^[1-9][0-9]*$ ]] || { usage >&2; return 2; }
+            if ! is_user_process "$proc/$target" || ! start=$(process_start "$proc/$target"); then
+                log "cannot identify PID $target as a live process for this user"
+                return 1
+            fi
+            ;;
+        --unit) valid_manual_unit "$target" || { usage >&2; return 2; } ;;
+        off) ;;
+    esac
+    prepare_runtime || return 1
+    exec {manual_lock}>> "$runtime/manual.lock" && flock "$manual_lock" || return 1
+    if [[ $kind == off ]]; then
+        rm -f -- "$runtime/manual"
+        return
+    fi
+    temporary=$(mktemp -- "$runtime/manual.XXXXXXXX") || return 1
+    if printf '%s %s %s\n' "$kind" "$target" "$start" > "$temporary" &&
+        mv -fT -- "$temporary" "$runtime/manual"; then
+        return 0
+    fi
+    rm -f -- "$temporary"
+    return 1
+)
+
+usage() {
+    printf '%s\n' 'Usage: gameshield run [--once]' \
+        '       gameshield on {--pid PID|--unit UNIT}' \
+        '       gameshield {off|status|doctor|release|--version|--help}' \
+        '  run       Monitor games and limit background applications.' \
+        '  --once    Run one scan and release all limits before exiting.' \
+        '  on        Shield a game process or unit on the next scan.' \
+        '  off       Clear manual shielding.' \
+        '  status    Show CPU selection and current daemon state.' \
+        '  doctor    Check system support and print fix hints.' \
+        '  release   Release all limits recorded by the daemon.'
+}
+
+main() {
+    case ${1:-} in
+        run)
+            if (($# == 1)); then
+                run_daemon 0
+            elif (($# == 2)) && [[ $2 == --once ]]; then
+                run_daemon 1
+            else
+                usage >&2
+                return 2
+            fi
+            ;;
+        on)
+            if (($# != 3)) || [[ $2 != --pid && $2 != --unit ]]; then
+                usage >&2
+                return 2
+            fi
+            set_manual "$2" "$3"
+            ;;
+        off|release|status|doctor|--version|--help)
+            if (($# != 1)); then
+                usage >&2
+                return 2
+            fi
+            case $1 in
+                off) set_manual off ;;
+                release) release_command ;;
+                status) status ;;
+                doctor) doctor ;;
+                --version) printf 'gameshield %s\n' "$version" ;;
+                --help) usage ;;
+            esac
+            ;;
+        *) usage >&2; return 2 ;;
+    esac
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    main "$@"
+fi

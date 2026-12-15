@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
+set -u
+shopt -s nullglob
+
+version=${TEST_SYSTEMD_VERSION:-255}
+if [[ $1 == --version ]]; then
+    [[ ${TEST_NO_SYSTEMD:-0} == 0 ]] || exit 1
+    printf 'systemd %s (test)\n' "$version"
+    exit 0
+fi
+[[ $1 == --user && ${TEST_NO_MANAGER:-0} == 0 ]] || exit 2
+shift
+
+list_units() {
+    [[ $* == '--type=service,scope --state=active --plain --no-legend' ]] || return 2
+    local dir id
+    for dir in "$TEST_SYSTEMCTL_UNITS"/*; do
+        id=${dir##*/}
+        [[ $id == *.scope || $id == *.service ]] || continue
+        [[ $(<"$dir/ActiveState") == active ]] || continue
+        printf '%s loaded active running Test unit\n' "$id"
+    done
+    return 0
+}
+
+show_units() {
+    local property only_values=0 unit dir value first=1
+    local -a properties=()
+    while (($#)); do
+        case $1 in
+            -p) properties+=("$2"); shift ;;
+            --property=*) properties+=("${1#*=}") ;;
+            --value) only_values=1 ;;
+            --) shift; break ;;
+            *) break ;;
+        esac
+        shift
+    done
+    if [[ ${properties[*]} == Version && $# == 0 ]]; then
+        printf '%s\n' "${TEST_MANAGER_VERSION:-$version}"
+        return
+    fi
+    if [[ ${properties[*]} == 'Id ControlGroup' ]]; then
+        printf '%s\n' "$*" >> "$TEST_SYSTEMCTL_INVENTORY"
+        [[ ${TEST_FAIL_SHOW:-0} == 0 ]] || return 1
+    fi
+    for unit in "$@"; do
+        ((first)) || printf '\n'
+        first=0
+        dir=$TEST_SYSTEMCTL_UNITS/$unit
+        if [[ ${properties[*]} == 'Id ControlGroup' && $unit == "${TEST_EXIT_DURING_SCAN:-}" ]]; then
+            printf 'inactive\n' > "$dir/ActiveState"
+            return 1
+        fi
+        if [[ ! -d $dir ]]; then
+            for property in "${properties[@]}"; do
+                if [[ $property == LoadState ]]; then
+                    ((only_values)) || printf 'LoadState='
+                    printf 'not-found\n'
+                fi
+            done
+            return 1
+        fi
+        for property in "${properties[@]}"; do
+            [[ -f $dir/$property ]] || return 2
+            value=$(<"$dir/$property")
+            ((only_values)) || printf '%s=' "$property"
+            printf '%s\n' "$value"
+        done
+    done
+}
+
+set_properties() {
+    [[ $1 == --runtime && $2 == -- && $# -ge 4 ]] || return 2
+    shift 2
+    local unit=$1 group dir assignment value step=0 reset=0
+    shift
+    dir=$TEST_SYSTEMCTL_UNITS/$unit
+    [[ -d $dir ]] || return 1
+    group=$GAMESHIELD_CGROUP$(<"$dir/ControlGroup")
+    printf '%s\n' "$unit $*" >> "$TEST_SYSTEMCTL_LOG"
+    if [[ $1 == CPUQuota= ]]; then
+        reset=1
+        [[ ${TEST_FAIL_RESET:-} != "$unit" ]] || return 1
+    elif [[ $1 == CPUQuota=* && ${TEST_REQUIRE_JOURNAL:-0} == 1 ]]; then
+        grep -Fq -- "$unit"$'\t' "$XDG_RUNTIME_DIR/gameshield/limited" || return 1
+    fi
+    for assignment in "$@"; do
+        if ((step == 1)); then
+            if ((reset)) && [[ ${TEST_PARTIAL_RESET:-} == "$unit" ]]; then
+                return 1
+            elif ((!reset)) && [[ ${TEST_PARTIAL_APPLY:-} == "$unit" ]]; then
+                return 1
+            fi
+        fi
+        ((++step))
+        value=${assignment#*=}
+        case ${assignment%%=*} in
+            CPUQuota)
+                if [[ -n $value ]]; then
+                    printf '%dms\n' "$(( ${value%%%} * 10 ))" > "$dir/CPUQuotaPerSecUSec"
+                    [[ ! -d $group ]] || printf '%d 100000\n' "$(( ${value%%%} * 1000 ))" > "$group/cpu.max"
+                else
+                    printf 'infinity\n' > "$dir/CPUQuotaPerSecUSec"
+                    if [[ -d $group && ${TEST_INEFFECTIVE_RESET:-} != "$unit" ]]; then
+                        printf 'max 100000\n' > "$group/cpu.max"
+                    fi
+                fi
+                ;;
+            AllowedCPUs)
+                ((version >= 244)) || return 1
+                printf '%s\n' "$value" > "$dir/AllowedCPUs"
+                if [[ -d $group && ${TEST_INEFFECTIVE_MASK:-} != "$unit" ]]; then
+                    printf '%s\n' "$value" > "$group/cpuset.cpus"
+                    printf '%s\n' "${value:-0-23}" > "$group/cpuset.cpus.effective"
+                fi
+                ;;
+            *) return 2 ;;
+        esac
+    done
+}
+
+case $1 in
+    list-units) shift; list_units "$@" ;;
+    show) shift; show_units "$@" ;;
+    set-property) shift; set_properties "$@" ;;
+    *) exit 2 ;;
+esac

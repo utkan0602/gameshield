@@ -1,0 +1,15 @@
+[Unit]
+Description=Shield games from background CPU load
+Documentation=man:gameshield(1)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart="@BINDIR@/gameshield" run
+ExecStopPost="@BINDIR@/gameshield" release
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=graphical-session.target

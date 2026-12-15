@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
+
+setup_fixture() {
+    local root=$BATS_TEST_TMPDIR
+    TEST_PROJECT=$(cd "$BATS_TEST_DIRNAME/.." && pwd)
+    export TEST_PROJECT
+    export PATH="$BATS_TEST_DIRNAME/bin:$PATH"
+    export GAMESHIELD_SYSFS="$root/intel/sys"
+    export GAMESHIELD_PROC="$root/intel/proc"
+    export GAMESHIELD_CGROUP="$root/intel/cgroup"
+    export XDG_CONFIG_HOME="$root/config"
+    export XDG_RUNTIME_DIR="$root/runtime"
+    export TEST_SYSTEMCTL_LOG="$root/systemctl.log"
+    export TEST_SYSTEMCTL_INVENTORY="$root/inventory.log"
+    export TEST_SYSTEMCTL_UNITS="$root/units"
+    unset GAMESHIELD_INTERVAL GAMESHIELD_BACKGROUND_CPUS GAMESHIELD_CPU_QUOTA
+    unset GAMESHIELD_ADAPTIVE GAMESHIELD_PSI_INTERVAL GAMESHIELD_PSI_HIGH GAMESHIELD_PSI_LOW
+    unset GAMESHIELD_QUOTA_MIN GAMESHIELD_GAME_PROCESSES GAMESHIELD_EXCLUDE
+    TEST_APP="/user.slice/user-$UID.slice/user@$UID.service/app.slice"
+    TEST_CPU="$GAMESHIELD_SYSFS/devices/system/cpu"
+    cp -R "$BATS_TEST_DIRNAME/fixtures/intel" "$root/intel"
+    mkdir -p "$GAMESHIELD_CGROUP$TEST_APP" "$XDG_CONFIG_HOME/gameshield" "$XDG_RUNTIME_DIR" \
+        "$TEST_SYSTEMCTL_UNITS" "$GAMESHIELD_PROC/self"
+    printf '0::%s\n' "$TEST_APP" > "$GAMESHIELD_PROC/self/cgroup"
+    cp "$GAMESHIELD_CGROUP/cgroup.controllers" "$GAMESHIELD_CGROUP${TEST_APP%/*}/cgroup.controllers"
+    printf '%s\n' 'interval=5' 'background_cpus=' 'cpu_quota=' 'adaptive=yes' 'psi_interval=2' \
+        'psi_high=10' 'psi_low=3' 'quota_min=100%' 'game_processes=' 'exclude=' \
+        > "$XDG_CONFIG_HOME/gameshield/gameshield.conf"
+    : > "$TEST_SYSTEMCTL_LOG"
+    : > "$TEST_SYSTEMCTL_INVENTORY"
+}
+
+load_daemon() {
+    # shellcheck source=bin/gameshield
+    source "$TEST_PROJECT/bin/gameshield"
+    prepare_runtime
+    platform_version
+    load_config
+    configure_selection
+}
+
+set_topology() {
+    local logical=$1 physical=$2 cpu core siblings
+    rm -r "$GAMESHIELD_SYSFS/devices/cpu_atom" "$GAMESHIELD_SYSFS/devices/cpu_core"
+    printf '0-%d\n' "$((logical - 1))" > "$TEST_CPU/online"
+    cp "$TEST_CPU/online" "$TEST_CPU/present"
+    for ((cpu=0; cpu<logical; cpu++)); do
+        core=$((cpu % physical))
+        siblings=$core
+        if ((logical > physical)); then
+            siblings+=",$((core + physical))"
+        fi
+        mkdir -p "$TEST_CPU/cpu$cpu/topology"
+        printf '%s\n' "$siblings" > "$TEST_CPU/cpu$cpu/topology/thread_siblings_list"
+    done
+}
+
+set_metric() {
+    local attribute=$1 cpu=0 value entry
+    shift
+    for value in "$@"; do
+        entry="$TEST_CPU/cpu$cpu/$attribute"
+        mkdir -p "${entry%/*}"
+        printf '%s\n' "$value" > "$entry"
+        ((++cpu))
+    done
+}
+
+app() {
+    local group=$TEST_APP/$1 unit=${2:-${1##*/}} dir
+    dir=$TEST_SYSTEMCTL_UNITS/$unit
+    mkdir -p "$GAMESHIELD_CGROUP$group" "$dir"
+    printf '%s\n' "$unit" > "$dir/Id"
+    printf '%s\n' "$group" > "$dir/ControlGroup"
+    printf 'loaded\n' > "$dir/LoadState"
+    printf 'active\n' > "$dir/ActiveState"
+    printf 'infinity\n' > "$dir/CPUQuotaPerSecUSec"
+    printf '\n' > "$dir/AllowedCPUs"
+}
+
+remove_unit() {
+    local dir=$TEST_SYSTEMCTL_UNITS/$1 group
+    group=$(<"$dir/ControlGroup")
+    rm -r -- "$dir" "$GAMESHIELD_CGROUP$group"
+}
+
+manual_game() {
+    fixture_process 765 game "/session-fixture.scope"
+    "$TEST_PROJECT/bin/gameshield" on --pid 765
+}
+
+pressure_tick() {
+    next_psi=$SECONDS
+    tick
+}
+
+fixture_process() {
+    local pid=$1 name=$2 path=$3
+    shift 3
+    mkdir -p "$GAMESHIELD_PROC/$pid" "$GAMESHIELD_CGROUP$path"
+    printf '%s\n' "$name" > "$GAMESHIELD_PROC/$pid/comm"
+    printf '0::%s\n' "$path" > "$GAMESHIELD_PROC/$pid/cgroup"
+    printf 'Uid:\t%d\t%d\t%d\t%d\n' "$UID" "$UID" "$UID" "$UID" > "$GAMESHIELD_PROC/$pid/status"
+    printf '%s (%s) S 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1\n' "$pid" "$name" > "$GAMESHIELD_PROC/$pid/stat"
+    printf '%s\0' "$@" > "$GAMESHIELD_PROC/$pid/environ"
+}
+
+set_pressure() {
+    printf 'some avg10=%s avg60=0.00 avg300=0.00 total=0\n' "$2" > "$1"
+}
+
+wait_for_call() {
+    local attempt
+    for ((attempt=0; attempt<100; attempt++)); do
+        if grep -Fxq "$*" "$TEST_SYSTEMCTL_LOG"; then
+            return 0
+        fi
+        sleep 0.05
+    done
+    return 1
+}

@@ -1,0 +1,229 @@
+.TH GAMESHIELD 1 "December 2026" "gameshield 0.1.0"
+.SH NAME
+gameshield \- limit background CPU use while playing games
+.SH SYNOPSIS
+.B gameshield
+.BR run " [" \-\-once ]
+.br
+.B gameshield on
+.RI { "\-\-pid PID" | "\-\-unit UNIT" }
+.br
+.B gameshield
+.RB { status | doctor | off | release | \-\-version | \-\-help }
+.SH DESCRIPTION
+.B gameshield
+is a systemd user daemon for Linux with cgroup v2.
+While a game is active it restricts eligible application scopes and services
+below the user manager's
+.B app.slice
+to background CPUs and applies a CPU quota per unit.
+It supports Intel hybrid, ARM big.LITTLE, AMD X3D, mixed Zen 5/5c and
+uniform CPU topologies.
+CPU placement requires cpuset delegation and systemd 244 or later.
+.PP
+The daemon detects Steam game scopes, nonzero Steam game IDs in process
+environments, configured process names and manual PID or unit targets.
+A detected game's cgroup and the daemon's own cgroup are protected along
+with their ancestors.
+Steam, portals, audio services, OBS, Gamescope and desktop shell and
+compositor units are excluded by default along with their ancestors.
+An unresolved game cgroup defers new limits and quota adjustments.
+If a unit lookup fails during a scan, gameshield retries the inventory once
+immediately. If both attempts fail, existing limits stay in place until a
+subsequent scan succeeds.
+.PP
+The daemon skips units with an existing CPU mask or quota for the duration
+of the game session. It clears its own limits when a game ends or it
+receives SIGTERM or SIGINT. Cleanup on shutdown makes up to three attempts
+one second apart. On startup it releases units previously recorded in the
+runtime state file before validating configuration.
+.SH COMMANDS
+.TP
+.BR run " [" \-\-once ]
+Monitor games and applications in the foreground.
+Normally started by
+.BR gameshield.service ,
+which follows the graphical session.
+With
+.BR \-\-once ,
+perform one scan, release the limits and exit.
+.TP
+.B status
+Show CPU selection and the starting quota. When the daemon is running,
+also show whether the game is active, the source of detection, protected
+and tracked units, the current quota, the last PSI sample and the mode.
+.TP
+.B doctor
+Check cgroup v2, systemd, the user manager, controller delegation, CPU
+selection,
+.B app.slice
+and CPU pressure support.
+.TP
+.BI "on \-\-pid " PID
+Protect the unit of a game process owned by the current user. The request
+expires when the process exits.
+.TP
+.BI "on \-\-unit " UNIT
+Protect an active user service, scope or slice, its subtree and its
+ancestors. The request expires when the unit becomes inactive.
+.TP
+.B off
+Clear the manual request while leaving automatic detection active.
+.TP
+.B release
+Release limits recorded in the runtime state file after the daemon stops.
+The service runs this command after it stops.
+.TP
+.B \-\-version
+Print the version.
+.TP
+.B \-\-help
+Print command usage.
+.SH CONFIGURATION
+Set one
+.I key=value
+per line.
+Blank lines and lines beginning with
+.B #
+are ignored.
+Settings are read from the global file, then the user file.
+Environment variables of the form
+.B GAMESHIELD_<UPPERCASE_KEY>
+take precedence.
+.TP
+.B interval
+Seconds between the start of game and application scans. Default 5.
+A scan that takes longer than this interval is followed immediately by the next scan.
+.TP
+.B background_cpus
+CPU list such as
+.BR 16\-23 .
+Empty selects CPUs automatically.
+The list must intersect the online CPUs available to
+.B app.slice
+at startup. Available SMT siblings are included.
+.TP
+.B cpu_quota
+Fixed CPU quota per unit, such as
+.BR 400% .
+Empty starts at 100% per background logical CPU.
+In quota-only mode this uses the background share calculated for uniform cores.
+A fixed quota disables adaptation.
+.TP
+.B adaptive
+Enable pressure-based quota changes. Default
+.BR yes .
+Use
+.B no
+to disable adaptation.
+.TP
+.B psi_interval
+Seconds between CPU pressure samples. Default 2.
+.TP
+.B psi_high
+Reduce quota to 70% of its current value above this CPU pressure percentage.
+Default 10.
+.TP
+.B psi_low
+Raise quota to 125% of its current value after three consecutive samples below
+this CPU pressure percentage. Default 3.
+.TP
+.B quota_min
+Minimum adaptive quota, capped at the starting quota. Default 100%.
+.TP
+.B game_processes
+Comma-separated Linux process names from
+.IR /proc/PID/comm .
+Linux truncates these names to 15 bytes. Longer entries produce a startup
+warning.
+.TP
+.B exclude
+Additional extended regular expression matched against unit names.
+.PP
+The
+.B cpu_quota
+and
+.B quota_min
+values accept integer percentages from 1 through 100 times the online CPU
+count at startup.
+.SH CPU SELECTION
+CPU placement uses online CPUs available to
+.BR app.slice .
+An explicit
+.B background_cpus
+list takes precedence over automatic selection.
+The uniform-core rule uses quota alone on four or fewer available physical
+cores. The AMD-specific rules require an AMD processor.
+The starting quota is 100% per selected background CPU, regardless of cpuset
+delegation. If the selected group is empty, gameshield uses the uniform
+rule's available CPU share as a quota.
+.PP
+Adaptive quota uses the highest available
+.B some avg10
+CPU pressure reading across detected games. A game in an application unit
+under
+.B app.slice
+uses that unit's pressure file. A game in a session scope or other cgroup
+uses system-wide CPU pressure. Changes under 10% are skipped. CPU placement
+is reevaluated when online CPUs or the effective mask of
+.B app.slice
+changes.
+.SH GAMEMODE
+To identify a non-Steam game from a GameMode hook, configure a fixed user
+scope name in the
+.B [custom]
+section of
+.IR gamemode.ini .
+.PP
+.nf
+start=/usr/local/bin/gameshield on --unit gameshield-game.scope
+end=/usr/local/bin/gameshield off
+.fi
+.PP
+Use the installed path to gameshield and start the game in that scope.
+.PP
+.nf
+systemd-run --user --scope --slice=app.slice \\
+    --unit=gameshield-game.scope gamemoderun ./my-game
+.fi
+.SH FILES
+.TP
+.I /etc/xdg/gameshield/gameshield.conf
+System-wide configuration. A custom build may use a different system
+configuration directory.
+.TP
+.I $XDG_CONFIG_HOME/gameshield/gameshield.conf
+User configuration.
+.B ~/.config
+is used when
+.B XDG_CONFIG_HOME
+is unset.
+.TP
+.I $XDG_RUNTIME_DIR/gameshield/limited
+Units with runtime limits to release.
+.TP
+.I $XDG_RUNTIME_DIR/gameshield/manual
+Manual shielding target.
+.TP
+.I $XDG_RUNTIME_DIR/gameshield/lock
+Single-daemon lock.
+.TP
+.I $XDG_RUNTIME_DIR/gameshield/status
+Snapshot of the latest live status.
+.PP
+The default runtime directory is
+.IR /run/user/UID .
+.SH EXIT STATUS
+Zero indicates success.
+.B run
+and
+.B doctor
+return nonzero if systemd or cgroup v2 is unavailable.
+An invalid command line returns 2.
+.B run
+and
+.B release
+return nonzero if cleanup remains incomplete.
+.SH SEE ALSO
+.BR systemctl (1),
+.BR systemd.resource-control (5)
