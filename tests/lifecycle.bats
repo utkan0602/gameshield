@@ -33,6 +33,7 @@ setup() {
     "$shield" run > "$TEST_TMPDIR/daemon.log" 2>&1 &
     test_daemon_pid=$!
     wait_for_call 'browser.scope CPUQuota=800% AllowedCPUs=16-23'
+    wait_for test -s "$XDG_RUNTIME_DIR/gameshield/status"
     kill -KILL "$test_daemon_pid"
     wait "$test_daemon_pid" 2>/dev/null || :
     test_daemon_pid=''
@@ -70,9 +71,29 @@ setup() {
 @test "INT releases limits before exiting successfully" {
     app app-steam-app42.scope
     app browser.scope
-    run timeout --preserve-status -s INT 2 "$shield" run
-    [ "$status" -eq 0 ]
-    grep -Fx 'browser.scope CPUQuota=800% AllowedCPUs=16-23' "$TEST_SYSTEMCTL_LOG"
+    local watchdog_fifo="$TEST_TMPDIR/watchdog"
+    mkfifo "$watchdog_fifo"
+    # Bash starts background jobs with SIGINT ignored. Reset it for the daemon.
+    env --default-signal=INT "$shield" run \
+        > "$TEST_TMPDIR/daemon.log" 2>&1 3>&- &
+    test_daemon_pid=$!
+    (
+        # Open the FIFO read/write so Bash can block without a writer or a sleep child.
+        if ! read -r -t 60 _ && kill -0 "$test_daemon_pid" 2>/dev/null; then
+            kill -KILL "$test_daemon_pid" 2>/dev/null || :
+        fi
+    ) <> "$watchdog_fifo" 3>&- &
+    local watchdog_pid=$!
+    local result=0
+    wait_for_call 'browser.scope CPUQuota=800% AllowedCPUs=16-23' || result=$?
+    if ((result == 0)); then
+        kill -INT "$test_daemon_pid" || result=$?
+    fi
+    wait "$test_daemon_pid" || result=$?
+    test_daemon_pid=''
+    kill -TERM "$watchdog_pid" 2>/dev/null || :
+    wait "$watchdog_pid" 2>/dev/null || :
+    [ "$result" -eq 0 ]
     grep -Fx 'browser.scope CPUQuota= AllowedCPUs=' "$TEST_SYSTEMCTL_LOG"
     [ ! -e "$XDG_RUNTIME_DIR/gameshield/limited" ]
 }
@@ -119,18 +140,17 @@ setup() {
 }
 
 @test "status shows the live source protected units and current pressure-adjusted quota" {
-    export GAMESHIELD_PSI_INTERVAL=1
+    # Keep the first reduced quota observable under sustained high pressure.
+    # shellcheck disable=SC2030  # per-test environment, each @test is a subshell
+    export GAMESHIELD_PSI_INTERVAL=1 GAMESHIELD_QUOTA_MIN=560%
     app app-steam-app42.scope
     app browser.scope
     set_pressure "$GAMESHIELD_CGROUP$TEST_APP/app-steam-app42.scope/cpu.pressure" 14.20
     "$shield" run > "$TEST_TMPDIR/daemon.log" 2>&1 &
     test_daemon_pid=$!
     wait_for_call 'browser.scope CPUQuota=560%'
-    for ((attempt=0; attempt<40; attempt++)); do
-        run "$shield" status
-        [[ $output == *'Current CPU quota per unit: 560%'* ]] && break
-        sleep 0.02
-    done
+    wait_for grep -Fxsq 'Current CPU quota per unit: 560%' "$XDG_RUNTIME_DIR/gameshield/status"
+    run "$shield" status
     [ "$status" -eq 0 ]
     [[ $output == *'Starting CPU quota per unit: 800%'* ]]
     [[ $output == *'Game active: yes'*'Game source: steam'* ]]
@@ -211,6 +231,7 @@ setup() {
 }
 
 @test "quota config accepts valid boundaries and rejects values above online capacity" {
+    # shellcheck disable=SC2031  # per-test environment, each @test is a subshell
     export GAMESHIELD_CPU_QUOTA=2400% GAMESHIELD_QUOTA_MIN=1%
     run "$shield" status
     [ "$status" -eq 0 ]

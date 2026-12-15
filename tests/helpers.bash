@@ -125,13 +125,17 @@ set_pressure() {
     printf 'some avg10=%s avg60=0.00 avg300=0.00 total=0\n' "$2" > "$1"
 }
 
-wait_for_call() {
-    local attempt
-    for ((attempt=0; attempt<100; attempt++)); do
-        if grep -Fxq "$*" "$TEST_SYSTEMCTL_LOG"; then
-            return 0
+wait_for() {
+    local deadline=$((SECONDS + 60))
+    until "$@"; do
+        if ((SECONDS >= deadline)); then
+            printf 'Timed out waiting for %s\n' "$*" >&2
+            return 1
         fi
         sleep 0.05
     done
-    return 1
+}
+
+wait_for_call() {
+    wait_for grep -Fxq -- "$*" "$TEST_SYSTEMCTL_LOG"
 }
