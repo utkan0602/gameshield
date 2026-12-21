@@ -22,6 +22,7 @@ declare -gA config=(
     [game_processes]='' [exclude]=''
 )
 declare -gA tracked=() applied=() applied_mask=() skipped=() downgraded=()
+declare -gA ownership=()
 declare -gA protected=() game_units=() unit_paths=() path_units=() targets=()
 declare -ga online=() available=() selected=() siblings=() uniform=() background=()
 declare -ga process_names=()
@@ -459,7 +460,7 @@ protect_game_path() {
     local path=$1
     protect_path "$path"
     while in_app_slice "$path"; do
-        if [[ ${path_units[$path]+unit} ]]; then
+        if [[ ${path_units[$path]+unit} || ${game_units[$path]+game} ]]; then
             game_units["$path"]=1
             return
         fi
@@ -550,16 +551,19 @@ process_start() {
     local -a fields
     read_line "$1/stat" || return 1
     read -r -a fields <<< "${line##*) }"
+    [[ ${fields[0]:-} != [ZX] ]] || return 2
     [[ ${fields[19]:-} =~ ^[0-9]+$ ]] || return 1
     printf '%s' "${fields[19]}"
 }
 
 manual_target() (
-    local kind='' target='' start extra current details key value id='' pid_path='' group='' state='' load=''
+    local kind='' target='' start extra current details key value id='' pid_path='' group='' state='' load='' result
+    regular_runtime_file "$runtime/manual" && regular_runtime_file "$runtime/manual.lock" || return 2
     [[ -f $runtime/manual ]] || return 1
     # Serialize expiry with replacements from on and off.
     local manual_lock
     exec {manual_lock}>> "$runtime/manual.lock" && flock -n "$manual_lock" || return 2
+    regular_runtime_file "$runtime/manual" || return 2
     [[ -f $runtime/manual ]] || return 1
     [[ -r $runtime/manual ]] || return 2
     read -r kind target start extra < "$runtime/manual" || :
@@ -567,7 +571,10 @@ manual_target() (
         --pid)
             if [[ $target =~ ^[1-9][0-9]*$ && $start =~ ^[0-9]+$ &&
                 -z $extra && -d $proc/$target ]] && is_user_process "$proc/$target"; then
-                current=$(process_start "$proc/$target") || return 2
+                current=$(process_start "$proc/$target") || {
+                    result=$?
+                    ((result == 2)) || [[ ! -d $proc/$target ]] || return 2
+                }
                 if [[ $current == "$start" ]]; then
                     if ! read_process_cgroup "$proc/$target" pid_path; then
                         printf '%s\n' "$pid_path"
@@ -664,6 +671,9 @@ discover() {
         if [[ $manual == *$'\n'* ]]; then
             manual_unit=${manual#*$'\n'}
             manual_tree=${path%/}/
+            if [[ $manual_unit == *.slice ]] && in_app_slice "$path"; then
+                game_units["$path"]=1
+            fi
         fi
         sources+=(manual)
         protect_game_path "$path"
@@ -687,27 +697,62 @@ discover() {
     done
 }
 
+regular_runtime_file() {
+    if [[ -L $1 || ( -e $1 && ! -f $1 ) ]]; then
+        log "unsafe runtime file $1"
+        return 1
+    fi
+}
+
+check_runtime() {
+    local file mode
+    if [[ -L $runtime || ! -d $runtime || ! -O $runtime ]] ||
+        ! mode=$(stat -c %a -- "$runtime") || [[ $mode != 700 ]]; then
+        log "unsafe runtime directory $runtime (requires ownership by this user and mode 0700)"
+        return 1
+    fi
+    for file in "$state_file" "$status_file" "$runtime/lock" "$runtime/manual" "$runtime"/*.lock; do
+        regular_runtime_file "$file" || return 1
+    done
+}
+
 prepare_runtime() {
     umask 077
-    mkdir -p -- "$runtime"
+    if [[ ! -e $runtime && ! -L $runtime ]]; then
+        mkdir -p -- "$runtime" || return 1
+    fi
+    check_runtime
 }
 
 load_state() {
-    local unit mask
+    local unit mask entry
+    # New records append desired quota and mask, previous values, and phase.
+    local mask_pattern='(none|[0-9][0-9,-]*)'
+    local entry_pattern="^[0-9]{1,9} $mask_pattern (-|[0-9]{1,9}) (-|$mask_pattern) (set|reset)$"
+    regular_runtime_file "$state_file" || return 1
     [[ -e $state_file ]] || return 0
     if [[ ! -f $state_file || ! -r $state_file ]]; then
         log "cannot read $state_file"
         return 1
     fi
-    while IFS=$'\t' read -r unit mask || [[ -n $unit ]]; do
+    while IFS=$'\t' read -r unit mask entry || [[ -n $unit ]]; do
         valid_unit "$unit" || continue
-        [[ $mask == 0 || $mask == 1 ]] || mask=$cpuset
+        if [[ -n $entry ]]; then
+            if [[ ! $entry =~ $entry_pattern || ( $mask != 0 && $mask != 1 ) ]]; then
+                log "ignoring invalid recovery entry for $unit"
+                continue
+            fi
+            ownership[$unit]=$entry
+        elif [[ $mask != 0 && $mask != 1 ]]; then
+            mask=$cpuset
+        fi
         tracked[$unit]=$mask
     done < "$state_file"
 }
 
 write_state() {
     local temporary unit written=1
+    regular_runtime_file "$state_file" || return 1
     if ((${#tracked[@]} == 0)); then
         rm -f -- "$state_file"
         return
@@ -715,7 +760,8 @@ write_state() {
     temporary=$(mktemp -- "$runtime/limited.XXXXXXXX") || return 1
     if {
         for unit in "${!tracked[@]}"; do
-            printf '%s\t%s\n' "$unit" "${tracked[$unit]}" || { written=0; break; }
+            printf '%s\t%s%s\n' "$unit" "${tracked[$unit]}" "${ownership[$unit]:+$'\t'${ownership[$unit]}}" ||
+                { written=0; break; }
         done
     } > "$temporary" && ((written)) && mv -fT -- "$temporary" "$state_file"; then
         return 0
@@ -772,23 +818,169 @@ release_mask_is_clear() {
     [[ -z $line ]]
 }
 
+read_unit_limits() {
+    local details key value load='' cpu_list=''
+    local -a mask_parts=()
+    # shellcheck disable=SC2034 # Passed by nameref to parse_cpus and format_cpus.
+    local -a allowed_cpus=()
+    manager_quota='' manager_mask='' path=''
+    details=$(systemctl --user show --all -p LoadState -p ControlGroup \
+        -p CPUQuotaPerSecUSec -p AllowedCPUs -- "$1" 2>/dev/null) || :
+    while IFS='=' read -r key value; do
+        case $key in
+            LoadState) load=$value ;;
+            ControlGroup) path=$value ;;
+            CPUQuotaPerSecUSec) manager_quota=${value:-infinity} ;;
+            AllowedCPUs) manager_mask=$value ;;
+        esac
+    done <<< "$details"
+    [[ $load != not-found ]] || return 2
+    [[ -n $load && -n $manager_quota ]] || return 1
+    if [[ -z $manager_mask ]]; then
+        manager_mask=none
+    else
+        IFS=$' \t' read -r -a mask_parts <<< "$manager_mask"
+        local IFS=,
+        if parse_cpus "${mask_parts[*]}" allowed_cpus; then
+            format_cpus allowed_cpus
+            manager_mask=$cpu_list
+        else
+            manager_mask=unknown
+        fi
+    fi
+}
+
+quota_percent() {
+    local part whole fraction unit scale total=0
+    local -a parts
+    if [[ $1 == infinity ]]; then
+        printf '0'
+        return
+    fi
+    # systemctl displays CPUQuotaPerSecUSec as a duration per second of CPU time.
+    read -r -a parts <<< "$1"
+    for part in "${parts[@]}"; do
+        [[ $part =~ ^([0-9]{1,9})(\.([0-9]{1,6}))?(us|ms|s|min|h|d|w)$ ]] || return 1
+        whole=${BASH_REMATCH[1]}
+        fraction=${BASH_REMATCH[3]}000000
+        unit=${BASH_REMATCH[4]}
+        case $unit in
+            us) scale=1 ;;
+            ms) scale=1000 ;;
+            s) scale=1000000 ;;
+            min) scale=60000000 ;;
+            h) scale=3600000000 ;;
+            d) scale=86400000000 ;;
+            w) scale=604800000000 ;;
+        esac
+        # Reject values larger than the maximum supported CPU count before multiplying.
+        ((10#$whole <= 1048576 && 10#$whole * scale <= 1048576000000)) || return 1
+        ((total += 10#$whole * scale + 10#${fraction:0:6} * scale / 1000000))
+    done
+    ((total > 0 && total % 10000 == 0)) || return 1
+    printf '%s' "$((total / 10000))"
+}
+
+cgroup_quota_matches() {
+    local line
+    if [[ $2 == 0 ]]; then
+        read_line "${cgroup%/}$1/cpu.max" && [[ $line == 'max '* ]]
+    else
+        quota_is_set "$1" "$2"
+    fi
+}
+
+verify_ownership() {
+    local unit=$1 expected_quota expected_mask previous_quota previous_mask phase
+    local path manager_quota manager_mask result
+    # Runtime CPU limits persist across service restarts.
+    read -r expected_quota expected_mask previous_quota previous_mask phase <<< "${ownership[$unit]}"
+    if read_unit_limits "$unit"; then
+        if [[ -n $path ]] && ! valid_cgroup_path "$path"; then
+            log "could not verify the cgroup for $unit; will retry"
+            return 1
+        fi
+        manager_quota=$(quota_percent "$manager_quota") || manager_quota=unknown
+    else
+        result=$?
+        ((result == 2)) && return 3
+        log "could not verify CPU limits for $unit; will retry"
+        return 1
+    fi
+    # A journaled write may have stopped after updating only systemd or only one property.
+    if [[ $phase == reset ]]; then
+        [[ $manager_quota != 0 ]] || manager_quota=$expected_quota
+        [[ $manager_mask != none ]] || manager_mask=$expected_mask
+    fi
+    if [[ ( $manager_quota != "$expected_quota" && $manager_quota != "$previous_quota" ) ||
+        ( $manager_mask != "$expected_mask" && $manager_mask != "$previous_mask" ) ]] ||
+        { valid_cgroup_path "$path" && ! cgroup_limits_match "$path" "$expected_quota" "$expected_mask" \
+            "$previous_quota" "$previous_mask" "$phase"; }; then
+        log "CPU limit ownership changed for $unit; leaving limits untouched"
+        skipped[$unit]=1
+        return 2
+    fi
+    # Return the checked cgroup path only to callers that request it.
+    if (($# == 2)); then
+        printf -v "$2" '%s' "$path"
+    fi
+}
+
+cgroup_limits_match() {
+    local path=$1 expected_quota=$2 expected_mask=$3 previous_quota=$4 previous_mask=$5 phase=$6
+    local group=${cgroup%/}$1 line
+    if [[ -e $group/cpu.max ]]; then
+        cgroup_quota_matches "$path" "$expected_quota" ||
+            { [[ $previous_quota != - ]] && cgroup_quota_matches "$path" "$previous_quota"; } ||
+            { [[ $phase == reset ]] && cgroup_quota_matches "$path" 0; } || return 1
+    fi
+    if [[ -e $group/cpuset.cpus ]]; then
+        [[ -r $group/cpuset.cpus ]] || return 1
+        read_line "$group/cpuset.cpus" || :
+        line=${line:-none}
+        [[ $line == "$expected_mask" || $line == "$previous_mask" || ( $phase == reset && $line == none ) ]]
+    fi
+}
+
+forget_unit() {
+    local unit=$1
+    unset 'tracked[$unit]' 'ownership[$unit]' 'applied[$unit]' 'applied_mask[$unit]'
+    state_dirty=1
+}
+
 release_unit() {
-    local unit=$1 path=${unit_paths[$1]:-} result file line cgroup_known=1
+    local unit=$1 group_path=${unit_paths[$1]:-} result file line cgroup_known=1 previous_entry
     local -a properties=(CPUQuota=)
     [[ ${tracked[$unit]} != 1 ]] || properties+=(AllowedCPUs=)
-    if [[ -z $path ]]; then
-        path=$(systemctl --user show -p ControlGroup --value -- "$unit" 2>/dev/null) || cgroup_known=0
+    if [[ ${ownership[$unit]+entry} ]]; then
+        if verify_ownership "$unit" group_path; then
+            previous_entry=${ownership[$unit]}
+            if [[ $previous_entry != *' reset' ]]; then
+                ownership[$unit]="${previous_entry% set} reset"
+                if ! save_state; then
+                    ownership[$unit]=$previous_entry
+                    return 1
+                fi
+            fi
+        else
+            result=$?
+            ((result > 1)) || return 1
+            forget_unit "$unit"
+            return
+        fi
+    elif [[ -z $group_path ]]; then
+        group_path=$(systemctl --user show -p ControlGroup --value -- "$unit" 2>/dev/null) || cgroup_known=0
     fi
     if set_limits "$unit" "${properties[@]}"; then
         if ((!cgroup_known)) &&
-            ! path=$(systemctl --user show -p ControlGroup --value -- "$unit" 2>/dev/null); then
+            ! group_path=$(systemctl --user show -p ControlGroup --value -- "$unit" 2>/dev/null); then
             log "could not verify cgroup cleanup for $unit; will retry"
             return 1
         fi
-        if valid_cgroup_path "$path"; then
-            file=${cgroup%/}$path/cpu.max
+        if valid_cgroup_path "$group_path"; then
+            file=${cgroup%/}$group_path/cpu.max
             if { [[ -e $file ]] && { ! read_line "$file" || [[ $line != 'max '* ]]; }; } ||
-                { [[ ${tracked[$unit]} == 1 ]] && ! release_mask_is_clear "$path"; }; then
+                { [[ ${tracked[$unit]} == 1 ]] && ! release_mask_is_clear "$group_path"; }; then
                 log "limits still present in the cgroup for $unit; will retry"
                 return 1
             fi
@@ -801,8 +993,7 @@ release_unit() {
             return 1
         fi
     fi
-    unset 'tracked[$unit]' 'applied[$unit]' 'applied_mask[$unit]'
-    state_dirty=1
+    forget_unit "$unit"
 }
 
 release_all() {
@@ -817,29 +1008,20 @@ release_all() {
 }
 
 preflight_limits() {
-    local unit=$1 path=$2 details key value quota_seen=0 line
-    details=$(systemctl --user show -p AllowedCPUs -p CPUQuotaPerSecUSec -- "$unit") || return 1
-    while IFS='=' read -r key value; do
-        case $key in
-            AllowedCPUs)
-                [[ -z $value ]] || return 2
-                ;;
-            CPUQuotaPerSecUSec)
-                [[ -z $value || $value == infinity ]] || return 2
-                quota_seen=1
-                ;;
-        esac
-    done <<< "$details"
+    local unit=$1 path manager_quota manager_mask line
+    read_unit_limits "$unit" || return 1
+    [[ $path == "$2" ]] || return 1
+    [[ $manager_quota == infinity && $manager_mask == none ]] || return 2
     # Also honor limits written directly to the cgroup.
     quota_is_set "$path" && return 2
     if read_line "${cgroup%/}$path/cpuset.cpus" && [[ -n $line ]]; then
         return 2
     fi
-    ((quota_seen))
+    return 0
 }
 
 apply_limits() {
-    local unit=$1 path=$2 flag=0 result
+    local unit=$1 path=$2 flag=0 result mask=none
     local -a properties=(CPUQuota="$quota%")
     if preflight_limits "$unit" "$path"; then
         :
@@ -855,11 +1037,13 @@ apply_limits() {
     fi
     if [[ -n $session_mask && ${downgraded[$unit]:-} != "$session_mask" ]]; then
         flag=1
+        mask=$session_mask
         properties+=(AllowedCPUs="$session_mask")
     fi
     tracked[$unit]=$flag
+    ownership[$unit]="$quota $mask 0 none set"
     if ! save_state; then
-        unset 'tracked[$unit]'
+        unset 'tracked[$unit]' 'ownership[$unit]'
         return 1
     fi
     if ! set_limits "$unit" "${properties[@]}" || ! quota_is_set "$path" "$quota"; then
@@ -873,10 +1057,9 @@ apply_limits() {
     if ((flag)) && ! mask_is_set "$path"; then
         log "AllowedCPUs was ineffective for $unit; keeping CPU quota only"
         downgraded[$unit]=$session_mask
-        if set_limits "$unit" AllowedCPUs= && release_mask_is_clear "$path"; then
+        if verify_ownership "$unit" && set_limits "$unit" AllowedCPUs= && release_mask_is_clear "$path"; then
             tracked[$unit]=0
-            # An older on-disk entry can safely reset both properties.
-            save_state || :
+            mask=none
         else
             log "could not clear AllowedCPUs for $unit; rolling back"
             release_unit "$unit" || :
@@ -886,9 +1069,45 @@ apply_limits() {
             return 0
         fi
     fi
+    ownership[$unit]="$quota $mask - - set"
+    save_state || :
     applied[$unit]=$quota
     applied_mask[$unit]=$session_mask
     log "limited $unit"
+}
+
+adjust_unit_quota() {
+    local unit=$1 group_path old_quota mask result
+    local previous_entry=${ownership[$1]}
+    if verify_ownership "$unit" group_path; then
+        :
+    else
+        result=$?
+        if ((result > 1)); then
+            forget_unit "$unit"
+            save_state || :
+        fi
+        return 1
+    fi
+    [[ $group_path == "${targets[$unit]}" ]] || return 1
+    read -r old_quota mask _ <<< "$previous_entry"
+    ownership[$unit]="$quota $mask $old_quota - set"
+    if ! save_state; then
+        ownership[$unit]=$previous_entry
+        return 1
+    fi
+    if set_limits "$unit" CPUQuota="$quota%" && quota_is_set "$group_path" "$quota"; then
+        ownership[$unit]="$quota $mask - - set"
+        save_state || :
+        applied[$unit]=$quota
+    else
+        log "could not adjust CPU quota for $unit; rolling back"
+        unset 'applied[$unit]' 'applied_mask[$unit]'
+        release_unit "$unit" || :
+        if ((state_dirty)); then
+            save_state || return 1
+        fi
+    fi
 }
 
 sync_limits() {
@@ -916,11 +1135,7 @@ sync_limits() {
             apply_limits "$unit" "${targets[$unit]}" || return 0
         elif [[ ${applied[$unit]+applied} && ${applied_mask[$unit]} == "$session_mask" &&
             ${applied[$unit]} != "$quota" ]]; then
-            if set_limits "$unit" CPUQuota="$quota%" && quota_is_set "${targets[$unit]}" "$quota"; then
-                applied[$unit]=$quota
-            else
-                log "could not adjust CPU quota for $unit; will retry"
-            fi
+            adjust_unit_quota "$unit" || :
         fi
     done
 }
@@ -1024,6 +1239,7 @@ adapt_quota() {
         if ((low_samples >= 3)); then
             low_samples=0
             next=$((quota * 5 / 4))
+            ((next > quota)) || next=$((quota + 1))
             ((next <= quota_ceiling)) || next=$quota_ceiling
         fi
     else
@@ -1039,6 +1255,7 @@ adapt_quota() {
 
 claim_run_lock() {
     local result
+    regular_runtime_file "$runtime/lock" || return 1
     if ! exec {run_lock}>> "$runtime/lock"; then
         log "cannot open $runtime/lock"
         return 1
@@ -1212,6 +1429,9 @@ publish_status() {
 
 status() {
     local status_lock
+    if [[ -e $runtime || -L $runtime ]]; then
+        check_runtime || return 1
+    fi
     if [[ -f $status_file && -f $runtime/lock ]] && exec {status_lock}< "$runtime/lock"; then
         if flock -s -n -E 75 "$status_lock"; then
             exec {status_lock}>&-
@@ -1308,7 +1528,9 @@ set_manual() (
         off) ;;
     esac
     prepare_runtime || return 1
+    regular_runtime_file "$runtime/manual.lock" || return 1
     exec {manual_lock}>> "$runtime/manual.lock" && flock "$manual_lock" || return 1
+    regular_runtime_file "$runtime/manual" || return 1
     if [[ $kind == off ]]; then
         rm -f -- "$runtime/manual"
         return

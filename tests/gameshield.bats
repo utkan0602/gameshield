@@ -346,17 +346,18 @@ setup() {
 
 @test "configuration reads comments, never executes values and honors environment overrides" {
     local config_file="$XDG_CONFIG_HOME/gameshield/gameshield.conf"
+    local marker="$TEST_TMPDIR/never-run"
     printf '%s\n' '  # comment' '' '  background_cpus = 4-7  ' 'cpu_quota = 200%' \
-        'unknown_key=42' "game_processes=\$(touch never-run)" >> "$config_file"
+        'unknown_key=42' "game_processes=\$(touch '$marker')" >> "$config_file"
     run "$TEST_PROJECT/bin/gameshield" status
+    [ ! -e "$marker" ]
     [ "$status" -eq 0 ]
     [[ $output == *"unknown key 'unknown_key'"* ]]
     [[ $output == *'Background CPUs: 4-7'* ]]
     [[ $output == *'Starting CPU quota per unit: 200%'* ]]
-    cd "$TEST_TMPDIR"
     GAMESHIELD_BACKGROUND_CPUS=2 GAMESHIELD_CPU_QUOTA=150% run "$TEST_PROJECT/bin/gameshield" status
+    [ ! -e "$marker" ]
     [ "$status" -eq 0 ]
     [[ $output == *'Background CPUs: 2'* ]]
     [[ $output == *'Starting CPU quota per unit: 150%'* ]]
-    [ ! -e never-run ]
 }

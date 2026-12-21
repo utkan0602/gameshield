@@ -31,6 +31,7 @@ show_units() {
         case $1 in
             -p) properties+=("$2"); shift ;;
             --property=*) properties+=("${1#*=}") ;;
+            --all) ;;
             --value) only_values=1 ;;
             --) shift; break ;;
             *) break ;;
@@ -65,6 +66,7 @@ show_units() {
         for property in "${properties[@]}"; do
             [[ -f $dir/$property ]] || return 2
             value=$(<"$dir/$property")
+            [[ $property != AllowedCPUs ]] || value=${value//,/ }
             ((only_values)) || printf '%s=' "$property"
             printf '%s\n' "$value"
         done
@@ -78,7 +80,8 @@ set_properties() {
     shift
     dir=$TEST_SYSTEMCTL_UNITS/$unit
     [[ -d $dir ]] || return 1
-    group=$GAMESHIELD_CGROUP$(<"$dir/ControlGroup")
+    group=$(<"$dir/ControlGroup")
+    group=${group:+$GAMESHIELD_CGROUP$group}
     printf '%s\n' "$unit $*" >> "$TEST_SYSTEMCTL_LOG"
     if [[ $1 == CPUQuota= ]]; then
         reset=1
@@ -99,8 +102,15 @@ set_properties() {
         case ${assignment%%=*} in
             CPUQuota)
                 if [[ -n $value ]]; then
-                    printf '%dms\n' "$(( ${value%%%} * 10 ))" > "$dir/CPUQuotaPerSecUSec"
-                    [[ ! -d $group ]] || printf '%d 100000\n' "$(( ${value%%%} * 1000 ))" > "$group/cpu.max"
+                    local percent=${value%%%}
+                    if ((percent < 100)); then
+                        printf '%dms\n' "$((percent * 10))" > "$dir/CPUQuotaPerSecUSec"
+                    elif ((percent % 100 == 0)); then
+                        printf '%ds\n' "$((percent / 100))" > "$dir/CPUQuotaPerSecUSec"
+                    else
+                        printf '%d.%06ds\n' "$((percent / 100))" "$((percent % 100 * 10000))" > "$dir/CPUQuotaPerSecUSec"
+                    fi
+                    [[ ! -d $group ]] || printf '%d 100000\n' "$((percent * 1000))" > "$group/cpu.max"
                 else
                     printf 'infinity\n' > "$dir/CPUQuotaPerSecUSec"
                     if [[ -d $group && ${TEST_INEFFECTIVE_RESET:-} != "$unit" ]]; then
