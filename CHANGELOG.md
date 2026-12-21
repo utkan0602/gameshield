@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Verify CPU limit ownership before recovery, including after a service restarts, and reject unsafe runtime directories and files.
+- Recover quotas below 4%, sample pressure from manually protected slices, and expire dead PID targets.
+- Validate installation paths and preserve modified global configuration on install and uninstall.
+
 ## 0.1.0
 
 - Detect Steam games and configured process names, with PID and unit targets for manual shielding.

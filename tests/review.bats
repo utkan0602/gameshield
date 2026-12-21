@@ -55,6 +55,23 @@ setup() {
     grep -Fx '  client.scope' "$status_file"
 }
 
+@test "manual slice shielding samples its own pressure inside app.slice" {
+    app app-game.slice
+    app app-game.slice/client.scope
+    app browser.scope
+    local pressure="$GAMESHIELD_CGROUP$TEST_APP/app-game.slice/cpu.pressure"
+    set_pressure "$pressure" 2.00
+    set_pressure "$GAMESHIELD_PROC/pressure/cpu" 35.00
+    "$shield" on --unit app-game.slice
+    load_daemon
+    tick
+    grep -Fx 'Last CPU pressure: 2.00%' "$status_file"
+    set_pressure "$pressure" 20.00
+    pressure_tick
+    grep -Fx 'Last CPU pressure: 20.00%' "$status_file"
+    grep -Fx 'browser.scope CPUQuota=560%' "$TEST_SYSTEMCTL_LOG"
+}
+
 @test "a legacy manual flag expires without enabling shielding" {
     app browser.scope
     load_daemon
@@ -72,6 +89,25 @@ setup() {
     tick
     [ ! -e "$runtime/manual" ]
     [ ! -s "$TEST_SYSTEMCTL_LOG" ]
+}
+
+@test "manual PID targets reject and expire zombie and dead processes" {
+    app browser.scope
+    load_daemon
+    local state
+    for state in Z X; do
+        manual_game
+        tick
+        [ -s "$state_file" ]
+        sed -i "s/) S /) $state /" "$GAMESHIELD_PROC/765/stat"
+        tick
+        [ ! -e "$runtime/manual" ]
+        [ ! -e "$state_file" ]
+        run "$shield" on --pid 765
+        [ "$status" -eq 1 ]
+        [[ $output == *'live process'* ]]
+        [ ! -e "$runtime/manual" ]
+    done
 }
 
 @test "an unresolved matching PID blocks new limits and pressure adjustments" {
@@ -183,18 +219,22 @@ setup() {
 @test "a pre-limited unit stays skipped for the game session" {
     app pinned.scope
     app capped.scope
+    app unknown.scope
     app browser.scope
     printf '0-3\n' > "$TEST_SYSTEMCTL_UNITS/pinned.scope/AllowedCPUs"
     printf '500ms\n' > "$TEST_SYSTEMCTL_UNITS/capped.scope/CPUQuotaPerSecUSec"
+    printf 'invalid\n' > "$TEST_SYSTEMCTL_UNITS/unknown.scope/AllowedCPUs"
     manual_game
     load_daemon
     tick > "$TEST_TMPDIR/tick.log" 2>&1
     [ "$(<"$TEST_SYSTEMCTL_UNITS/pinned.scope/AllowedCPUs")" = 0-3 ]
     [ "$(<"$TEST_SYSTEMCTL_UNITS/capped.scope/CPUQuotaPerSecUSec")" = 500ms ]
+    [ "$(<"$TEST_SYSTEMCTL_UNITS/unknown.scope/AllowedCPUs")" = invalid ]
     printf '\n' > "$TEST_SYSTEMCTL_UNITS/pinned.scope/AllowedCPUs"
     printf 'infinity\n' > "$TEST_SYSTEMCTL_UNITS/capped.scope/CPUQuotaPerSecUSec"
+    printf '\n' > "$TEST_SYSTEMCTL_UNITS/unknown.scope/AllowedCPUs"
     tick >> "$TEST_TMPDIR/tick.log" 2>&1
-    [ "$(grep -c 'because it already has CPU limits' "$TEST_TMPDIR/tick.log")" -eq 2 ]
+    [ "$(grep -c 'because it already has CPU limits' "$TEST_TMPDIR/tick.log")" -eq 3 ]
     [ "$(wc -l < "$TEST_SYSTEMCTL_LOG")" -eq 1 ]
     "$shield" off
     tick
@@ -203,6 +243,142 @@ setup() {
     grep -Fx 'capped.scope CPUQuota=800% AllowedCPUs=16-23' "$TEST_SYSTEMCTL_LOG"
 }
 
+@test "external quota and mask changes relinquish ownership during adaptation" {
+    app browser.scope
+    app editor.scope
+    manual_game
+    load_daemon
+    tick
+    "$BATS_TEST_DIRNAME/bin/systemctl" --user set-property --runtime -- browser.scope CPUQuota=50%
+    printf '0-3\n' > "$GAMESHIELD_CGROUP$TEST_APP/editor.scope/cpuset.cpus"
+    : > "$TEST_SYSTEMCTL_LOG"
+    set_pressure "$GAMESHIELD_PROC/pressure/cpu" 20.00
+    pressure_tick
+    [ ! -s "$TEST_SYSTEMCTL_LOG" ]
+    [ "$(<"$GAMESHIELD_CGROUP$TEST_APP/browser.scope/cpu.max")" = '50000 100000' ]
+    [ "$(<"$GAMESHIELD_CGROUP$TEST_APP/editor.scope/cpuset.cpus")" = 0-3 ]
+    [ "${#tracked[@]}" -eq 0 ]
+    [ "${#applied[@]}" -eq 0 ]
+    [ "${#applied_mask[@]}" -eq 0 ]
+    [ "${#ownership[@]}" -eq 0 ]
+    [ ! -e "$state_file" ]
+    local status_text
+    status_text=$(<"$status_file")
+    [[ $status_text != *browser.scope* && $status_text != *editor.scope* ]]
+
+    # Even if another tool restores the old values, gameshield has relinquished ownership.
+    "$BATS_TEST_DIRNAME/bin/systemctl" --user set-property --runtime -- browser.scope CPUQuota=800%
+    printf '16-23\n' > "$GAMESHIELD_CGROUP$TEST_APP/editor.scope/cpuset.cpus"
+    : > "$TEST_SYSTEMCTL_LOG"
+    tick
+    "$shield" off
+    tick
+    [ ! -s "$TEST_SYSTEMCTL_LOG" ]
+    [ "$(<"$GAMESHIELD_CGROUP$TEST_APP/browser.scope/cpu.max")" = '800000 100000' ]
+    [ "$(<"$GAMESHIELD_CGROUP$TEST_APP/editor.scope/cpuset.cpus")" = 16-23 ]
+    [ ! -e "$state_file" ]
+}
+
+@test "a unit disappearing after inventory is forgotten when adjusting its quota" {
+    app browser.scope
+    manual_game
+    load_daemon
+    tick
+    remove_unit browser.scope
+    # shellcheck disable=SC2030  # per-test state, each @test is a subshell
+    quota=560
+    # Call directly rather than through run so the daemon state stays in this shell.
+    if adjust_unit_quota browser.scope; then
+        false
+    fi
+    [ "${#tracked[@]}" -eq 0 ]
+    [ "${#applied[@]}" -eq 0 ]
+    [ "${#applied_mask[@]}" -eq 0 ]
+    [ "${#ownership[@]}" -eq 0 ]
+    [ ! -e "$state_file" ]
+}
+
+@test "quota_percent parses systemd durations into integral percentages" {
+    load_daemon
+    local value expected
+    while IFS='|' read -r value expected; do
+        run quota_percent "$value"
+        [ "$status" -eq 0 ]
+        [ "$output" = "$expected" ]
+    done <<'EOF'
+10ms|1
+500ms|50
+1s|100
+2.500000s|250
+2.500s|250
+1min|6000
+1min 1.500000s|6150
+infinity|0
+EOF
+    for value in 125us 0s abc; do
+        run quota_percent "$value"
+        [ "$status" -eq 1 ]
+    done
+}
+
+@test "read_unit_limits normalizes systemd CPU masks and marks invalid masks unknown" {
+    app browser.scope
+    load_daemon
+    local value expected manager_quota manager_mask path
+    while IFS='|' read -r value expected; do
+        printf '%s\n' "$value" > "$TEST_SYSTEMCTL_UNITS/browser.scope/AllowedCPUs"
+        read_unit_limits browser.scope
+        [ "$manager_mask" = "$expected" ]
+        [ "$manager_quota" = infinity ]
+        [ "$path" = "$TEST_APP/browser.scope" ]
+    done <<'EOF'
+0-1 3|0-1,3
+0-3 |0-3
+0  2|0,2
+|none
+invalid|unknown
+EOF
+}
+
+@test "ownership verification leaves the caller's cgroup path intact" {
+    app browser.service
+    manual_game
+    load_daemon
+    tick
+    local path="$TEST_APP/browser.service"
+    printf '\n' > "$TEST_SYSTEMCTL_UNITS/browser.service/ControlGroup"
+    verify_ownership browser.service
+    [ "$path" = "$TEST_APP/browser.service" ]
+}
+
+@test "adaptive quota recovers from 1 percent in steps of at least one" {
+    app browser.scope
+    manual_game
+    export GAMESHIELD_QUOTA_MIN=1%
+    load_daemon
+    local sample expected
+    set_pressure "$GAMESHIELD_PROC/pressure/cpu" 20.00
+    tick
+    # shellcheck disable=SC2031  # per-test state, each @test is a subshell
+    for ((sample=0; sample<24 && quota>1; sample++)); do
+        pressure_tick
+    done
+    # shellcheck disable=SC2031  # per-test state, each @test is a subshell
+    [ "$quota" -eq 1 ]
+    set_pressure "$GAMESHIELD_PROC/pressure/cpu" 1.00
+    # shellcheck disable=SC2031  # per-test state, each @test is a subshell
+    for expected in 2 3 4; do
+        pressure_tick
+        pressure_tick
+        pressure_tick
+        [ "$quota" -eq "$expected" ]
+        grep -Fx "browser.scope CPUQuota=$expected%" "$TEST_SYSTEMCTL_LOG"
+    done
+    run "$shield" release
+    [ "$status" -eq 0 ]
+    grep -Fx 'browser.scope CPUQuota= AllowedCPUs=' "$TEST_SYSTEMCTL_LOG"
+    [ ! -e "$state_file" ]
+}
 @test "successful resets reconcile a stale state file even with no remaining tracked units" {
     app browser.scope
     manual_game
@@ -245,11 +421,12 @@ setup() {
     app browser.scope
     app editor.scope
     export TEST_INEFFECTIVE_MASK=browser.scope
+    export GAMESHIELD_BACKGROUND_CPUS=0-3,8-11
     manual_game
     load_daemon
     tick
     grep -Fx 'browser.scope AllowedCPUs=' "$TEST_SYSTEMCTL_LOG"
-    grep -Fx 'editor.scope CPUQuota=800% AllowedCPUs=16-23' "$TEST_SYSTEMCTL_LOG"
+    grep -Fx 'editor.scope CPUQuota=800% AllowedCPUs=0-3,8-11' "$TEST_SYSTEMCTL_LOG"
     [ "${tracked[browser.scope]}" -eq 0 ]
     [ "$(<"$GAMESHIELD_CGROUP$TEST_APP/browser.scope/cpu.max")" = '800000 100000' ]
     "$shield" off
@@ -265,6 +442,9 @@ setup() {
     "$shield" off
     export TEST_INEFFECTIVE_RESET=browser.scope
     tick
+    [ -s "$state_file" ]
+    run "$shield" release
+    [ "$status" -eq 1 ]
     [ -s "$state_file" ]
     unset TEST_INEFFECTIVE_RESET
     tick

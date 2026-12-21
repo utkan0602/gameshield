@@ -4,7 +4,7 @@ gameshield is a systemd user daemon that limits background CPU use while you pla
 
 The daemon detects Steam game scopes and processes with Steam game IDs. You can also list process names or name a game process or unit manually. It protects game cgroups, its own cgroup and their ancestors. Steam, portals, audio services, OBS, Gamescope, common desktop shells and compositors, accessibility services and D-Bus are excluded by default along with their cgroup ancestors.
 
-When the game ends or the daemon stops, gameshield clears the limits it set. It skips units that already have a CPU mask or quota for the duration of the game session. It records affected units under `$XDG_RUNTIME_DIR/gameshield/limited` before applying limits. After an abrupt stop, startup releases the recorded units before reading configuration.
+When the game ends or the daemon stops, gameshield clears its limits from units whose CPU limits still match its recovery journal, including after a service restarts. It skips units that already have a CPU mask or quota for the duration of the game session. It records affected units under `$XDG_RUNTIME_DIR/gameshield/limited` before applying limits. After an abrupt stop, startup checks the journal before reading configuration.
 
 ## Requirements
 
@@ -27,7 +27,7 @@ systemctl --user enable --now gameshield.service
 
 The service starts and stops with the systemd user graphical session. The default prefix is `/usr/local`. Package builds can stage files with `make install PREFIX=/usr DESTDIR=/path/to/staging`. The Makefile also accepts `BINDIR`, `MANDIR`, `SYSTEMD_USER_DIR` and `SYSCONFDIR`.
 
-To remove a source installation, stop and disable the service with `systemctl --user disable --now gameshield.service`, then run `sudo make uninstall` with the same install paths. The uninstall target removes the installed global configuration file.
+To remove a source installation, stop and disable the service with `systemctl --user disable --now gameshield.service`, then run `sudo make uninstall` with the same install paths. Uninstall removes the global configuration file only if it still matches the shipped default.
 
 ## Usage
 
@@ -66,7 +66,7 @@ gameshield selects from online CPUs allowed by the effective mask of `app.slice`
 
 The starting quota is 100% per selected background logical CPU, including in quota-only operation. If the selected group is empty, shielding uses the available share from the uniform rule as a quota. With four or fewer available physical cores that share is two physical cores where possible while leaving one for the game, with a one-CPU minimum. Placement is reevaluated when online CPUs or the effective mask of `app.slice` changes.
 
-Adaptive mode drops the current quota to 70% when the game's CPU pressure exceeds `psi_high`. It raises the quota to 125% after three consecutive readings below `psi_low`, up to the starting quota. The daemon skips changes under 10%. It uses the highest available reading from the detected games. Games in application units under `app.slice` use those units' PSI files. Games in session scopes or other cgroups use system-wide CPU pressure. If the applicable PSI files are unavailable, the current quota stays fixed. Every PSI adjustment uses a fresh game and application scan. An unresolved game cgroup defers new limits and quota adjustments until the next scan.
+Adaptive mode drops the current quota to 70% when the game's CPU pressure exceeds `psi_high`. It raises the quota to 125% after three consecutive readings below `psi_low`, with a minimum increase of one percentage point and a cap at the starting quota. The daemon skips changes under 10%. It uses the highest available reading from the detected games. Games in application units and manually shielded slices under `app.slice` use those units' PSI files. Games in session scopes or other cgroups use system-wide CPU pressure. If the applicable PSI files are unavailable, the current quota stays fixed. Every PSI adjustment uses a fresh game and application scan. An unresolved game cgroup defers new limits and quota adjustments until the next scan.
 
 ## Configuration
 
